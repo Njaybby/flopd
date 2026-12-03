@@ -1,0 +1,9 @@
+[Unit]
+Description=flopd review (Haiku/Grok supervisor)
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+Environment=PATH=@PATH@
+ExecStart=@PYTHON@ -m flopd.supervisor review
+TimeoutStartSec=1800

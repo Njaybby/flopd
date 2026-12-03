@@ -1,0 +1,26 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+
+# Technocore identity
+*.pem
+*.key
+agent-keystore*.json
+.keystore-pass*
+keystore-password*.txt
+.identity-passphrase
+.env
+
+# Local editor files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# flopd runtime state: wallet, password, settings, history. Never commit.
+flopd/var/
+
+# FLOP CLI install (rebuilt from tools/flop-cli/package-lock.json by setup.sh)
+tools/flop-cli/node_modules/

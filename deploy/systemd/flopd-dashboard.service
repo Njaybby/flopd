@@ -1,0 +1,12 @@
+[Unit]
+Description=flopd dashboard on 127.0.0.1:8787
+
+[Service]
+WorkingDirectory=@ROOT@
+Environment=PATH=@PATH@
+ExecStart=@PYTHON@ -m flopd.dashboard
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

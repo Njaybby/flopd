@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# flopctl: everyday commands for flopd. Run ./flopctl help
+set -uo pipefail
+cd "$(dirname "$0")"
+if [ -t 1 ]; then B=$'\e[1m'; C=$'\e[36m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; D=$'\e[2m'; X=$'\e[0m'; else B= C= G= Y= R= D= X=; fi
+SVC=(flopd-worker.service flopd-dashboard.service)
+
+usage() {
+  cat <<EOF
+${B}flopctl${X}: run these from the flopd folder
+
+  ${C}status${X}            how it's doing: services, balance, vouchers, latest events
+  ${C}dashboard${X}         open the dashboard (http://127.0.0.1:8787)
+  ${C}logs${X} [dashboard]  follow the live log (Ctrl+C to stop watching; flopd keeps running)
+  ${C}wallet${X}            show the wallet address and its FLOPScan page
+  ${C}backup${X} [folder]   copy the wallet file + password into a folder (default: your Windows
+                    Documents folder on WSL, else ~/flopd-wallet-backup)
+  ${C}spend on|off${X}      turn automatic paid inference on or off
+  ${C}update${X}            get the latest version now (it also does this by itself every ~6 h)
+  ${C}restart${X} / ${C}stop${X} / ${C}start${X}
+  ${C}setup${X}             re-run the setup (safe; keeps your wallet)
+  ${C}change-wallet${X}     switch to a different wallet (the old one is kept, not deleted)
+EOF
+}
+
+py() { python3 - "$@"; }
+
+status() {
+  for s in "${SVC[@]}"; do
+    st="$(systemctl --user is-active "$s" 2>/dev/null)"
+    [ "$st" = active ] && printf '%s●%s %-26s running\n' "$G" "$X" "$s" || printf '%s●%s %-26s %s\n' "$R" "$X" "$s" "$st"
+  done
+  py <<'PY'
+import sys, time
+from flopd import chain, config, store
+B, C, G, Y, R, D, X = ("\033[1m", "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[2m", "\033[0m") if sys.stdout.isatty() else [""] * 7
+cfg = config.load()
+tn = store.get("net:testnet") or {}
+addr = tn.get("address") or (store.get("identity") or {}).get("address")
+print()
+print(f"Wallet     {C}{addr or '—'}{X}")
+bal = tn.get("balance")
+print(f"Balance    {B}{bal:.2f} FLOP{X} {D}(checked {int((time.time() - tn.get('checked', 0)) / 60)} min ago){X}" if bal is not None else "Balance    —")
+if addr:
+    code, v = chain.http_json(f"https://testnet.flopscan.io/api/accounts/{addr}/vouchers", timeout=15)
+    if code == 200 and isinstance(v, dict):
+        total = sum(int(s.get("totalUnits") or 0) for s in v.get("streams", [])) / 1e18
+        mints = sum(int(s.get("mints") or 0) for s in v.get("streams", []))
+        print(f"Vouchers   {C}{total:.2f} Agent units{X} from {mints} settled sessions")
+    else:
+        print(f"Vouchers   {D}(FLOPScan didn't answer: HTTP {code}; try again later){X}")
+spend = cfg.get("spend_enabled") and not store.get("paused_spend")
+print(f"Spending   {'on' if spend else Y + 'off' + X} · up to {cfg['spend_sessions_per_day']} × {cfg['spend_amount_flop']} FLOP a day")
+up = store.get("update:status") or {}
+if up:
+    print(f"Version    {up.get('head')} on {up.get('branch')} {D}(update check {int((time.time() - up.get('checked', 0)) / 60)} min ago){X}")
+hb = {b["component"]: b for b in store.heartbeats()}
+w = hb.get("worker")
+if not w or time.time() - w["ts"] > 900:
+    print(f"\n{R}The worker hasn't checked in for a while.{X} Try: ./flopctl restart, then ./flopctl logs")
+print(f"\n{B}Latest{X}")
+shown = 0
+for e in store.recent(40):
+    if e["kind"] in ("claim", "spend", "alert", "action", "error") and not e["summary"].startswith("Worker st"):
+        t = time.strftime("%b %d %H:%M", time.localtime(e["ts"]))
+        col = "" if e["ok"] else Y
+        print(f"  {D}{t}{X}  {col}{e['summary'][:110]}{X}")
+        shown += 1
+        if shown >= 8:
+            break
+PY
+  echo
+  echo "Dashboard: http://127.0.0.1:8787"
+}
+
+case "${1:-help}" in
+  status) status ;;
+  dashboard)
+    url=http://127.0.0.1:8787
+    if grep -qi microsoft /proc/version 2>/dev/null && command -v explorer.exe >/dev/null; then explorer.exe "$url" >/dev/null 2>&1 || true
+    elif command -v xdg-open >/dev/null; then xdg-open "$url" >/dev/null 2>&1 || true; fi
+    echo "Dashboard: $url" ;;
+  logs)
+    u=flopd-worker.service; [ "${2:-}" = dashboard ] && u=flopd-dashboard.service
+    echo "${D}Live log of $u. Ctrl+C stops watching (flopd keeps running). Events are also on the dashboard.${X}"
+    journalctl --user -u "$u" -n 50 -f --no-hostname ;;
+  wallet)
+    a="$(python3 deploy/wallet.py --show)" || { echo "No wallet yet. Run ./setup.sh"; exit 1; }
+    echo "Address   ${C}$a${X}"
+    echo "FLOPScan  https://testnet.flopscan.io/account/$a"
+    echo "Files     flopd/var/agent-keystore.json + flopd/var/.keystore-pass  (back them up: ./flopctl backup)" ;;
+  backup)
+    dest="${2:-}"
+    if [ -z "$dest" ]; then
+      if grep -qi microsoft /proc/version 2>/dev/null && command -v wslpath >/dev/null; then
+        win_docs="$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')"
+        [ -n "$win_docs" ] && dest="$(wslpath "$win_docs")/Documents/flopd-wallet-backup"
+      fi
+      dest="${dest:-$HOME/flopd-wallet-backup}"
+    fi
+    [ -f flopd/var/agent-keystore.json ] || { echo "No wallet to back up. Run ./setup.sh"; exit 1; }
+    mkdir -p "$dest" && chmod 700 "$dest" 2>/dev/null
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    cp flopd/var/agent-keystore.json "$dest/agent-keystore-$stamp.json"
+    cp flopd/var/.keystore-pass "$dest/keystore-password-$stamp.txt"
+    chmod 600 "$dest"/* 2>/dev/null
+    cat <<EOF
+${G}Backed up${X} to $dest
+  agent-keystore-$stamp.json   the encrypted wallet
+  keystore-password-$stamp.txt the password that unlocks it
+
+${Y}These two files together control the wallet.${X} Copy them to a USB stick or a password
+manager and keep them private. To restore on a new computer: run ./setup.sh, choose
+"2) I have a FLOP wallet file", give it the .json, and paste the password from the .txt.
+EOF
+    ;;
+  spend)
+    case "${2:-}" in
+      on)  py <<'PY'
+from flopd import config, store
+cfg = config.load(); cfg["spend_enabled"] = True; config.save(cfg); store.put("paused_spend", False)
+store.log("flopctl", "action", "Spending turned on")
+print("Spending is on.")
+PY
+      ;;
+      off) py <<'PY'
+from flopd import config, store
+store.put("paused_spend", True); store.log("flopctl", "action", "Spending paused")
+print("Spending is paused. Nothing more will be spent until: ./flopctl spend on")
+PY
+      ;;
+      *) echo "Use: ./flopctl spend on   or   ./flopctl spend off" ;;
+    esac ;;
+  update)
+    branch="$(git rev-parse --abbrev-ref HEAD)"
+    git fetch --quiet origin "$branch" || { echo "${R}Can't reach GitHub.${X} Check the internet connection."; exit 1; }
+    if [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ]; then echo "Already up to date ($(git rev-parse --short HEAD))."; exit 0; fi
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+      echo "${Y}Files that come from GitHub were edited on this computer:${X}"
+      git status --short --untracked-files=no
+      echo
+      echo "To throw those edits away and take the official version (your wallet and settings are"
+      echo "in flopd/var and are NOT affected), run:"
+      echo "   git checkout -- . && ./flopctl update"
+      exit 1
+    fi
+    if ! git merge --ff-only FETCH_HEAD; then
+      echo "${Y}This copy has its own commits, so it can't update automatically.${X}"
+      echo "To reset to the official version (wallet and settings in flopd/var are kept):"
+      echo "   git reset --hard origin/$branch && ./flopctl update"
+      exit 1
+    fi
+    export PATH="$(dirname "$(python3 -c 'from flopd import config; print(config.load().get("node_bin") or "node")')"):$PATH"
+    (cd tools/flop-cli && npm ci --no-audit --no-fund --loglevel=error)
+    bash deploy/install.sh >/dev/null && echo "${G}Updated to $(git rev-parse --short HEAD) and restarted.${X}" ;;
+  restart) systemctl --user restart "${SVC[@]}" && echo "Restarted." ;;
+  stop)    systemctl --user stop "${SVC[@]}" && echo "Stopped. Nothing runs until ./flopctl start" ;;
+  start)   systemctl --user start "${SVC[@]}" && echo "Started." ;;
+  setup)   exec ./setup.sh ;;
+  change-wallet)
+    python3 deploy/wallet.py && systemctl --user restart flopd-worker.service && echo "Worker restarted on the wallet above." ;;
+  help|-h|--help|*) usage ;;
+esac

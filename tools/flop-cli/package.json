@@ -1,0 +1,11 @@
+{
+  "name": "flopd-flop-cli",
+  "version": "1.0.0",
+  "description": "Pinned FLOP CLI for flopd. The SDK relay patch (deploy/patch-flop-sdk.py) is written for this exact version.",
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@flop-labs/cli": "0.10.8"
+  },
+  "private": true
+}

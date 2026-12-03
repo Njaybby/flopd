@@ -1,0 +1,14 @@
+[Unit]
+Description=flopd worker (FLOP testnet agent loop)
+After=network-online.target
+
+[Service]
+WorkingDirectory=@ROOT@
+Environment=PATH=@PATH@
+ExecStart=@PYTHON@ -m flopd.worker
+Restart=always
+RestartSec=20
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=default.target
