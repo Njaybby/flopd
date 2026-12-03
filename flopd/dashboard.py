@@ -50,7 +50,7 @@ _cache: dict = {}
 def refresh_external() -> None:
     """Public lookups the page shows, cached so a page load never waits on the network."""
     addr = (store.get("net:testnet") or {}).get("address")
-    if addr and ADDRESS_RE.match(addr) and time.time() - _cache.get("vouchers_ts", 0) > 300:
+    if addr and ADDRESS_RE.match(addr) and time.time() - _cache.get("vouchers_ts", 0) > 120:
         code, body = chain.http_json(f"https://testnet.flopscan.io/api/accounts/{addr}/vouchers", timeout=20)
         if code == 200 and isinstance(body, dict):
             _cache["vouchers"] = {"total": sum(int(s.get("totalUnits") or 0) for s in body.get("streams", [])) / 1e18,
@@ -157,6 +157,7 @@ def state() -> dict:
         "claim": {"busy_count": store.get("claim:busy_count") or 0, "next": store.get("next:claim"),
                   "pending": bool(store.get("claim:pending"))},
         "next_spend": store.get("next:spend"),
+        "activity": store.get("activity"),
         "spent_today": store.get(f"spent:testnet:{time.strftime('%Y-%m-%d', time.gmtime())}") or 0,
         "explorer": "https://testnet.flopscan.io",
         "update": store.get("update:status"),

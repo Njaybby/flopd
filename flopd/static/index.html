@@ -228,7 +228,7 @@ footer{margin-top:28px;font-family:var(--mono);font-size:12px;color:var(--faint)
       </div>
     </section>
   </div>
-  <footer><span>Local only · 127.0.0.1 · refreshes every 15 s</span><span id="ver"></span><span id="did"></span></footer>
+  <footer><span>Local only · 127.0.0.1 · refreshes every 10 s</span><span id="ver"></span><span id="did"></span></footer>
 </main>
 <div class="tip" id="tip" role="tooltip"></div>
 <div id="toast" role="status"></div>
@@ -341,12 +341,16 @@ function render(d) {
   else if (s.runway === 0) { v = "Earning, but <span>out of runway.</span>"; sub = "The balance is at the reserve. Sessions resume as soon as a faucet refill lands."; }
   else if (s.settled.length) { v = `Earning on testnet. <span>${fmt(vTotal ?? 0, 1)} vouchers</span> so far.`; sub = `Each settled session pays a miner and mints one Agent voucher unit per FLOP. Next session ${until(d.next_spend)}.`; }
   else { v = "Ready to <span>spend.</span>"; sub = "Scoring is live. The first settled session will mint vouchers."; }
+  const act = d.activity;
+  if (act && act.kind === "session" && s.workerOk) {
+    sub = `Paying ${act.amount} FLOP to miner ${short(act.miner)} (${act.model}) for an answer · ${Math.max(1, Math.round((now() - act.started) / 60))} min so far. Sessions take about 4–8 min to settle.`;
+  }
   $("#verdict").innerHTML = v; $("#sub").textContent = sub; $("#kicker").textContent = kick;
 
   const chip = (cls, t) => `<span class="chip"><i class="dot ${cls}"></i>${esc(t)}</span>`;
   const busy = s.claim.busy_count || 0;
   $("#chips").innerHTML =
-    chip(s.workerOk ? "ok" : "bad", s.workerOk ? "Worker running" : "Worker down") +
+    chip(s.workerOk ? (d.activity ? "cy" : "ok") : "bad", !s.workerOk ? "Worker down" : d.activity ? "Session in progress" : "Worker running") +
     chip(s.spendOn ? "cy" : "warn", s.spendOn ? `Spending ${s.cfg.spend_sessions_per_day}×/day` : "Spending paused") +
     chip(s.relay?.code === 200 && s.relay.routes ? "ok" : "warn", !s.relay ? "Relay: not checked yet" : s.relay.code === 429 ? "Relay busy" : s.relay.code === 200 ? `${s.relay.routes} relay route${s.relay.routes === 1 ? "" : "s"} live` : "Relay unavailable") +
     chip(busy ? "warn" : "ok", busy ? `Faucet queue full · ${busy} tries` : "Faucet clear");
@@ -474,7 +478,7 @@ async function load() {
   try { render(await (await fetch("/api/state")).json()); }
   catch { $("#live").textContent = "can't reach flopd"; $("#live").className = "live stale"; }
 }
-load(); setInterval(load, 15000);
+load(); setInterval(load, 10000);
 </script>
 </body>
 </html>

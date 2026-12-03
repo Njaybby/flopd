@@ -397,6 +397,7 @@ def claim(network: str, status: dict) -> None:
         code, body = chain.http_json(f"{config.FAUCET}{path}", data={"address": address, "client": "flopd"})
     if isinstance(body, dict) and body.get("success"):
         store.log(SRC, "claim", f"Faucet granted {body.get('amount')} FLOP ({body.get('tier')})", network=network, detail=body)
+        defer("probe", 30)
         if network == "testnet" and not store.get("alerted:testnet_claim_ok"):
             store.put("alerted:testnet_claim_ok", True)
             store.log(SRC, "alert", "First testnet faucet grant received. The wallet has testnet FLOP.", network=network)
@@ -558,6 +559,8 @@ def spend(cfg: dict, network: str) -> None:
     env = dict(os.environ, FLOP_KEY_PASSWORD=config.KEYSTORE_PASS.read_text().strip())
     started = time.time()
     store.beat("worker", True, f"spending on {route['miner'][:8]} ({route['model']})")
+    store.put("activity", {"kind": "session", "miner": route["miner"], "model": route["model"],
+                           "amount": amount, "started": started})
     try:
         proc = subprocess.run(argv, cwd=config.ROOT, env=env, capture_output=True, text=True,
                               timeout=int(cfg["spend_timeout_seconds"]))
@@ -567,6 +570,7 @@ def spend(cfg: dict, network: str) -> None:
         bad = store.get("spend:bad_miners", {})
         bad[route["miner"]] = time.time() + 6 * 3600
         store.put("spend:bad_miners", bad)
+        store.put("activity", None)
         store.log(SRC, "spend", f"Session on {route['miner'][:8]} timed out after {cfg['spend_timeout_seconds']}s. "
                   "The channel may still settle; check FLOPScan before assuming a loss.", ok=False, network=network,
                   detail={"route": route})
@@ -589,6 +593,9 @@ def spend(cfg: dict, network: str) -> None:
                + ("" if ok or not msg else f": {str(msg)[:160]}"))
     store.log(SRC, "spend", summary, ok=ok, network=network,
               detail={"result": result, "stderr": proc.stderr[-2000:], "prompt": prompt, "route": route})
+    if ok:
+        defer("probe", 30)  # show the new balance right away
+    store.put("activity", None)
     if ok and network == "testnet":
         # The 10 FLOP refill unlocks once >= 0.5 FLOP has paid a miner. Ask soon, but let the
         # settlement finalize first. The faucet's own 24 h cap stops any double grant.
@@ -615,6 +622,7 @@ def main() -> int:
         return 2
     pub = bytes.fromhex(ident["pubkey"])
     store.put("identity", ident)
+    store.put("activity", None)
     who = ident["did"] or ident["address"]
     store.log(SRC, "action", f"Worker started for {who[:20]}…{who[-6:]}")
     status = store.get("status", {})

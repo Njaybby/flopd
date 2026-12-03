@@ -49,7 +49,7 @@ DEFAULTS: dict = {
     #   "auto": devnet rehearsal until a testnet faucet is verified, then testnet.
     #   "devnet" / "testnet": pin it.
     "mode": "auto",
-    "loop_seconds": 300,
+    "loop_seconds": 60,  # how often the loop wakes; each task keeps its own schedule
     "probe_every_seconds": 600,
     "docs_every_seconds": 1800,
     "claim_every_seconds": 86400,
