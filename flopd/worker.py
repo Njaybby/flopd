@@ -467,8 +467,14 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
     The relay only lists miners it can forward a wallet session to; we never pick a miner we control.
     """
     relay = cfg["spend_relay"].rstrip("/")
+    # The relay's miner directory allows very few requests per IP: only the worker asks, and only when
+    # it is about to spend. The dashboard shows this recorded answer instead of polling it.
     code, body = chain.http_json(f"{relay}/api/miner-relay", timeout=20)
     routes = body.get("data") if isinstance(body, dict) else None
+    live_now = [r for r in routes or [] if r.get("expiresAt", 0) > time.time() * 1000]
+    store.put("relay:last", {"code": code, "checked": time.time(), "routes": len(live_now),
+                             "models": sorted({r.get("model") for r in live_now if r.get("model")}),
+                             "error": body.get("error") if isinstance(body, dict) else None})
     if code != 200 or not isinstance(routes, list):
         store.log(SRC, "spend", f"Miner relay unavailable ({code}). Retrying later.", ok=False, network=network)
         return None

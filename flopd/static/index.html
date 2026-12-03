@@ -348,7 +348,7 @@ function render(d) {
   $("#chips").innerHTML =
     chip(s.workerOk ? "ok" : "bad", s.workerOk ? "Worker running" : "Worker down") +
     chip(s.spendOn ? "cy" : "warn", s.spendOn ? `Spending ${s.cfg.spend_sessions_per_day}×/day` : "Spending paused") +
-    chip(s.relay?.routes ? "ok" : "warn", s.relay ? `${s.relay.routes} relay route${s.relay.routes === 1 ? "" : "s"} live` : "Relay unknown") +
+    chip(s.relay?.code === 200 && s.relay.routes ? "ok" : "warn", !s.relay ? "Relay: not checked yet" : s.relay.code === 429 ? "Relay busy" : s.relay.code === 200 ? `${s.relay.routes} relay route${s.relay.routes === 1 ? "" : "s"} live` : "Relay unavailable") +
     chip(busy ? "warn" : "ok", busy ? `Faucet queue full · ${busy} tries` : "Faucet clear");
 
   // vouchers
@@ -409,7 +409,10 @@ function render(d) {
     return `<div><i class="dot ${cls}" style="margin-top:6px"></i><div class="t">${name}<small>${esc(what)}</small></div><div class="v">${b ? ago(b.ts) : "not run"}${extra || ""}</div></div>`;
   };
   const w = u("flopd-worker.service");
-  const relayRow = `<div><i class="dot ${s.relay?.routes ? "ok" : "warn"}" style="margin-top:6px"></i><div class="t">Miner relay<small>${s.relay ? esc(s.relay.models.join(", ") || "no models") : "—"}</small></div><div class="v">${s.relay ? s.relay.routes + " live" : "—"}</div></div>`;
+  const r = s.relay, limited = r && r.code === 429;
+  const relayNote = !r ? "checked when a session is due" : limited ? "busy (rate-limited), retrying later"
+    : r.code !== 200 ? `unavailable (${r.code || "no answer"})` : (r.models || []).join(", ") || "no miners online";
+  const relayRow = `<div><i class="dot ${r && r.code === 200 && r.routes ? "ok" : "warn"}" style="margin-top:6px"></i><div class="t">Miner relay<small>${esc(relayNote)}</small></div><div class="v">${r ? (r.code === 200 ? r.routes + " live · " : "") + ago(r.checked) : "—"}</div></div>`;
   $("#systems").innerHTML =
     row("Worker", s.hb.worker, 900, "Spends, claims, probes the chain", Number(w.NRestarts) > 0 ? ` · ${w.NRestarts}↻` : "") + relayRow +
     (d.ai_reviewers ? row("Haiku", s.hb.haiku, 4 * 3600, "Reviews everything every 3 h", nextRun("flopd-review.timer")) +

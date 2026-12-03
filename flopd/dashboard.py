@@ -68,13 +68,6 @@ def refresh_external() -> None:
         _cache["faucet"] = {"status": f.get("status"), "pending": f.get("pendingGrants"),
                             "refill_remaining": refill.get("remainingFlop"), "refill_limit": refill.get("limitFlop"),
                             "signing_held": body.get("signingHeld"), "as_of": body.get("asOf"), "checked": time.time()}
-    relay = (config.load().get("spend_relay") or "").rstrip("/")
-    if relay:
-        code, body = chain.http_json(f"{relay}/api/miner-relay", timeout=20)
-        if code == 200 and isinstance(body, dict):
-            routes = [r for r in body.get("data") or [] if r.get("expiresAt", 0) > time.time() * 1000]
-            _cache["relay"] = {"routes": len(routes), "models": sorted({r.get("model") for r in routes if r.get("model")}),
-                               "checked": time.time()}
 
 
 def background() -> None:
@@ -160,7 +153,7 @@ def state() -> dict:
         "hist": {n: store.get(f"hist:{n}") or [] for n in config.NETWORKS},
         "vouchers": _cache.get("vouchers"),
         "faucet": _cache.get("faucet"),
-        "relay": _cache.get("relay"),
+        "relay": store.get("relay:last"),  # recorded by the worker; the directory is rate-limited
         "claim": {"busy_count": store.get("claim:busy_count") or 0, "next": store.get("next:claim"),
                   "pending": bool(store.get("claim:pending"))},
         "next_spend": store.get("next:spend"),
