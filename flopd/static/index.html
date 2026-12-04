@@ -321,7 +321,8 @@ function derive(d) {
   const runway = tn.balance != null ? Math.max(0, Math.floor((tn.balance - RESERVE) / (amt + FEE))) : null;
   const settled = (d.sessions || []).filter(s => s.ok);
   const spendOn = cfg.spend_enabled && !d.spend_paused;
-  return {hb, workerOk, tn, cfg, amt, runway, settled, spendOn, v: d.vouchers, f: d.faucet, relay: d.relay, claim: d.claim || {}};
+  const fee = d.fees || {}, feeHigh = !!fee.high;
+  return {hb, workerOk, tn, cfg, amt, runway, settled, spendOn, fee, feeHigh, v: d.vouchers, f: d.faucet, relay: d.relay, claim: d.claim || {}};
 }
 
 function render(d) {
@@ -337,7 +338,13 @@ function render(d) {
   let v, sub, kick = "Agent · Testnet";
   const vTotal = s.v?.total;
   if (!s.workerOk) { v = "The worker <span>isn't running.</span>"; sub = "Nothing is being spent, claimed or watched. Restart it from Controls. If it keeps stopping, ask Claude to look."; }
-  else if (!s.spendOn) { v = "Spending is <span>paused.</span>"; sub = "The worker is healthy, but it won't buy inference until you switch spending back on."; }
+  else if (!s.spendOn) {
+    const pi = d.pause_info, who = pi ? ({haiku: "Haiku", grok: "Grok", supervisor: "you (via Claude)", flopctl: "you", dashboard: "you"}[pi.by] || pi.by) : null;
+    v = "Spending is <span>paused.</span>";
+    sub = (pi && d.spend_paused ? `Paused by ${who} ${ago(pi.ts)}: ${pi.reason}` : "The worker is healthy, but it won't buy inference until you switch spending back on.")
+      + (s.feeHigh ? ` Network fees are ${fmt(s.fee.multiplier, 0)}× normal right now, so waiting is cheaper anyway.` : "");
+  }
+  else if (s.feeHigh) { v = "Waiting for <span>network fees</span> to drop."; sub = `Chain fees are ${fmt(s.fee.multiplier, 0)}× normal, so one session would cost about ${fmt(s.fee.est_session_fees, 1)} FLOP in fees on top of the ${s.amt} paid to the miner. Spending resumes by itself below ${s.fee.limit}×.`; }
   else if (s.runway === 0) { v = "Earning, but <span>out of runway.</span>"; sub = "The balance is at the reserve. Sessions resume as soon as a faucet refill lands."; }
   else if (s.settled.length) { v = `Earning on testnet. <span>${fmt(vTotal ?? 0, 1)} vouchers</span> so far.`; sub = `Each settled session pays a miner and mints one Agent voucher unit per FLOP. Next session ${until(d.next_spend)}.`; }
   else { v = "Ready to <span>spend.</span>"; sub = "Scoring is live. The first settled session will mint vouchers."; }
@@ -353,7 +360,8 @@ function render(d) {
     chip(s.workerOk ? (d.activity ? "cy" : "ok") : "bad", !s.workerOk ? "Worker down" : d.activity ? "Session in progress" : "Worker running") +
     chip(s.spendOn ? "cy" : "warn", s.spendOn ? `Spending ${s.cfg.spend_sessions_per_day}×/day` : "Spending paused") +
     chip(s.relay?.code === 200 && s.relay.routes ? "ok" : "warn", !s.relay ? "Relay: not checked yet" : s.relay.code === 429 ? "Relay busy" : s.relay.code === 200 ? `${s.relay.routes} relay route${s.relay.routes === 1 ? "" : "s"} live` : "Relay unavailable") +
-    chip(busy ? "warn" : "ok", busy ? `Faucet queue full · ${busy} tries` : "Faucet clear");
+    chip(busy ? "warn" : "ok", busy ? `Faucet queue full · ${busy} tries` : "Faucet clear") +
+    (s.fee.multiplier != null ? chip(s.feeHigh ? "bad" : s.fee.multiplier > 1.5 ? "warn" : "ok", s.feeHigh ? `Fees ${fmt(s.fee.multiplier, 0)}× normal` : `Fees ${fmt(s.fee.multiplier, 1)}× (normal)`) : "");
 
   // vouchers
   $("#vTotal").innerHTML = vTotal != null ? `${fmt(vTotal, 1)}<small>units</small>` : "—";
@@ -417,8 +425,10 @@ function render(d) {
   const relayNote = !r ? "checked when a session is due" : limited ? "busy (rate-limited), retrying later"
     : r.code !== 200 ? `unavailable (${r.code || "no answer"})` : (r.models || []).join(", ") || "no miners online";
   const relayRow = `<div><i class="dot ${r && r.code === 200 && r.routes ? "ok" : "warn"}" style="margin-top:6px"></i><div class="t">Miner relay<small>${esc(relayNote)}</small></div><div class="v">${r ? (r.code === 200 ? r.routes + " live · " : "") + ago(r.checked) : "—"}</div></div>`;
+  const fm = s.fee.multiplier;
+  const feeRow = `<div><i class="dot ${fm == null ? "" : s.feeHigh ? "bad" : fm > 1.5 ? "warn" : "ok"}" style="margin-top:6px"></i><div class="t">Network fees<small>${fm == null ? "not read yet" : s.feeHigh ? `congested: ≈ ${fmt(s.fee.est_session_fees, 2)} FLOP fees per session · waits under ${s.fee.limit}×` : `≈ ${fmt(s.fee.est_session_fees, 2)} FLOP fees per session`}</small></div><div class="v">${fm == null ? "—" : fmt(fm, fm >= 10 ? 0 : 1) + "× · " + ago(s.fee.checked)}</div></div>`;
   $("#systems").innerHTML =
-    row("Worker", s.hb.worker, 900, "Spends, claims, probes the chain", Number(w.NRestarts) > 0 ? ` · ${w.NRestarts}↻` : "") + relayRow +
+    row("Worker", s.hb.worker, 900, "Spends, claims, probes the chain", Number(w.NRestarts) > 0 ? ` · ${w.NRestarts}↻` : "") + relayRow + feeRow +
     (d.ai_reviewers ? row("Haiku", s.hb.haiku, 4 * 3600, "Reviews everything every 3 h", nextRun("flopd-review.timer")) +
       row("Grok", s.hb.grok, 4 * 3600, "Watches @flop_labs and the docs", nextRun("flopd-xwatch.timer")) : "");
   document.querySelectorAll('[data-a="run-review"],[data-a="run-xwatch"]').forEach(b => b.hidden = !d.ai_reviewers);
@@ -428,14 +438,15 @@ function render(d) {
   // sessions
   const ss = d.sessions || [];
   $("#sessMeta").textContent = ss.length ? `${s.settled.length} settled · ${ss.length - s.settled.length} failed` : "";
-  $("#sessions").innerHTML = ss.length ? `<thead><tr><th>When</th><th>Result</th><th>Miner</th><th class="hide-s">Model</th><th class="n">Time</th><th class="n">Paid</th></tr></thead><tbody>` +
+  $("#sessions").innerHTML = ss.length ? `<thead><tr><th>When</th><th>Result</th><th>Miner</th><th class="hide-s">Model</th><th class="n">Time</th><th class="n">Paid</th><th class="n" title="Balance before minus after: miner payment plus chain fees">Cost</th></tr></thead><tbody>` +
     ss.map((x, i) => {
       const key = String(x.ts), open = openRows.has(key);
       return `<tr class="s" data-k="${key}" tabindex="0" aria-expanded="${open}"><td class="num">${day(x.ts)}</td>
-        <td><span class="res"><i class="dot ${x.ok ? "ok" : "bad"}"></i>${x.ok ? "Settled" : "Failed"}</span></td>
+        <td><span class="res"><i class="dot ${x.ok ? "ok" : "bad"}"></i>${x.ok ? "Settled" : "Failed"}</span>${!x.ok && x.reason ? `<br><small class="muted">${esc(x.reason)}</small>` : ""}</td>
         <td class="tag">${x.miner ? short(x.miner) : "—"}</td><td class="tag hide-s">${esc(x.model || "—")}</td>
-        <td class="n">${x.seconds != null ? x.seconds + " s" : "—"}</td><td class="n">${x.ok && x.escrow != null ? fmt(x.escrow, 2) : "—"}</td></tr>` +
-        (open ? `<tr class="x"><td colspan="6">${x.prompt ? `<b>Prompt</b>${esc(x.prompt)}<br><br>` : ""}${x.reply ? `<b>Reply</b>${esc(x.reply)}` : `<b>Worker note</b>${esc(x.summary)}`}${x.miner ? `<br><br><b>Miner</b><span class="mono">${esc(x.miner)}</span>` : ""}</td></tr>` : "");
+        <td class="n">${x.seconds != null ? x.seconds + " s" : "—"}</td><td class="n">${x.ok && x.escrow != null ? fmt(x.escrow, 2) : "—"}</td>
+        <td class="n">${x.cost != null ? fmt(x.cost, 2) : "—"}</td></tr>` +
+        (open ? `<tr class="x"><td colspan="7">${!x.ok && x.reason ? `<b>Why it failed</b>${esc(x.reason)}<br><br>` : ""}${x.cost != null ? `<b>Cost</b>${fmt(x.cost, 3)} FLOP = ${x.ok ? fmt(x.escrow, 2) + " to the miner + " : "escrow refunded · "}${fmt(x.fees, 3)} chain fees${x.fee_multiplier ? ` (fees were ${fmt(x.fee_multiplier, x.fee_multiplier >= 10 ? 0 : 1)}× normal)` : ""}<br><br>` : ""}${x.prompt ? `<b>Prompt</b>${esc(x.prompt)}<br><br>` : ""}${x.reply ? `<b>Reply</b>${esc(x.reply)}` : `<b>Worker note</b>${esc(x.summary)}`}${x.miner ? `<br><br><b>Miner</b><span class="mono">${esc(x.miner)}</span>` : ""}</td></tr>` : "");
     }).join("") + "</tbody>"
     : `<tbody><tr><td class="muted">No sessions yet.</td></tr></tbody>`;
 

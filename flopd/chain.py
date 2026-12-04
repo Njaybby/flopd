@@ -103,6 +103,18 @@ def free_balance(endpoint: str, pubkey: bytes, decimals: int = 18) -> float | No
     return free / 10**decimals
 
 
+# twox128("TransactionPayment") + twox128("NextFeeMultiplier"): the same key on every Substrate chain.
+FEE_MULTIPLIER_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"
+
+
+def fee_multiplier(endpoint: str) -> float | None:
+    """The chain's transaction-fee multiplier (1.0 = normal). It climbs when blocks are full."""
+    raw = rpc(endpoint, "state_getStorage", [FEE_MULTIPLIER_KEY])
+    if not raw:
+        return None
+    return int.from_bytes(bytes.fromhex(raw[2:]), "little") / 1e18
+
+
 def page_text(url: str) -> str:
     status, raw = http(url, timeout=30)
     if status != 200:

@@ -72,6 +72,9 @@ DEFAULTS: dict = {
                       "--max-flop", "{amount}", "--max-duration", "1200", "--max-tokens", "256",
                       "--via", "offer", "--json"],
     "spend_timeout_seconds": 1500,
+    # Skip sessions while chain fees are congested: above this multiple of the normal fee, one
+    # session can cost more in fees than it pays the miner. 1.0 = normal.
+    "max_fee_multiplier": 3,
     "market_every_seconds": 1800,
     "indexer_testnet": None,
     # Cooperative close pays the whole escrow, and the voucher follows what was paid.

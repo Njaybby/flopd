@@ -225,6 +225,8 @@ def probe(pub: bytes) -> dict:
             n["spec_version"] = chain.rpc(net["rpc"], "state_getRuntimeVersion").get("specVersion")
             time.sleep(1.5)
             n["balance"] = chain.free_balance(net["rpc"], pub, static.get("decimals", 18))
+            time.sleep(1.5)
+            n["fee_multiplier"] = chain.fee_multiplier(net["rpc"])
             n["ok"] = n["genesis_ok"]
             if not n["genesis_ok"]:
                 n["error"] = "genesis hash mismatch: refusing to trust this RPC"
@@ -512,6 +514,81 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
             "indexer": indexer or ""}
 
 
+# Rough FLOP of chain fees one session pays (open + close/timeout) per 1x of fee multiplier,
+# measured on testnet 2026-12-04: 2.57 FLOP of fees at ~87-150x.
+FEE_PER_SESSION_AT_1X = 0.025
+
+
+def fee_gate(cfg: dict, network: str) -> bool:
+    """True when chain fees are normal enough to spend. Logs once when fees go high and once when they recover."""
+    try:
+        mult = chain.fee_multiplier(config.NETWORKS[network]["rpc"])
+    except Exception:  # noqa: BLE001
+        return True  # can't read it: don't block on a flaky RPC
+    if mult is None:
+        return True
+    limit = float(cfg.get("max_fee_multiplier") or 0)
+    high = bool(limit) and mult > limit
+    store.put(f"fees:{network}", {"multiplier": mult, "checked": time.time(), "limit": limit, "high": high,
+                                   "est_session_fees": round(mult * FEE_PER_SESSION_AT_1X, 3)})
+    was_high = store.get(f"spend:fee_wait:{network}")
+    if high and not was_high:
+        store.put(f"spend:fee_wait:{network}", True)
+        store.log(SRC, "spend", f"Network fees are {mult:.0f}x normal, so a session would cost about "
+                  f"{mult * FEE_PER_SESSION_AT_1X:.1f} FLOP in fees alone. Waiting until they drop under {limit:g}x.",
+                  ok=False, network=network, detail={"fee_multiplier": mult})
+    elif not high and was_high:
+        store.put(f"spend:fee_wait:{network}", False)
+        store.log(SRC, "spend", f"Network fees are back to {mult:.1f}x normal. Spending resumes.", network=network,
+                  detail={"fee_multiplier": mult})
+    return not high
+
+
+def failure_reason(msg: str) -> str:
+    """One plain-English line for why a session failed."""
+    m = msg or ""
+    checks = [
+        ("Unsupported runtime spec", "flopd's FLOP software is older than the chain (update needed)"),
+        ("congested", "miner busy: network congested"),
+        ('"busy"', "miner busy"),
+        ("MinerCapacityFullyReserved", "miner full: no free capacity"),
+        ("Inference (openai) error 500", "miner's AI server crashed (500)"),
+        ("did not acknowledge", "miner never accepted the channel"),
+        ("acknowledgement timed out", "miner never accepted the channel"),
+        ("no live signed offer", "miner's offer expired before the open"),
+        ("OfferEscrowBelowMinimum", "escrow below the miner's minimum"),
+        ("insufficient", "not enough FLOP for escrow plus fees"),
+        ("Inability to pay", "not enough FLOP for escrow plus fees"),
+    ]
+    for needle, text in checks:
+        if needle in m:
+            return text
+    return m.split(" (channel ")[0][:140] or "unknown error"
+
+
+def parse_cli_json(text: str) -> dict:
+    """The CLI prints one JSON object (stdout on success, stderr on failure) plus log lines."""
+    text = (text or "").strip()
+    if not text:
+        return {}
+    start, end = text.find("{"), text.rfind("}")
+    for cand in (text, text[start:end + 1] if start >= 0 else ""):
+        try:
+            v = json.loads(cand)
+            return v if isinstance(v, dict) else {}
+        except (json.JSONDecodeError, ValueError):
+            continue
+    # stderr: the JSON block ends at the first line that is exactly "}"
+    if start >= 0:
+        cut = text.find("\n}", start)
+        try:
+            v = json.loads(text[start:cut + 2])
+            return v if isinstance(v, dict) else {}
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return {"raw": text[-2000:]}
+
+
 def spend(cfg: dict, network: str) -> None:
     if not cfg["spend_enabled"] or not cfg["spend_command"]:
         return
@@ -543,6 +620,9 @@ def spend(cfg: dict, network: str) -> None:
                       ok=False, network=network)
         defer("spend", 3600)
         return
+    if not fee_gate(cfg, network):
+        defer("spend", 900)
+        return
     if relay_mode:
         route = pick_relay_route(cfg, network)
         if not route:
@@ -557,6 +637,11 @@ def spend(cfg: dict, network: str) -> None:
             "indexer": route["indexer"], "amount": amount, "prompt": prompt}
     argv = [a.format(**fill) for a in cfg["spend_command"]]
     env = dict(os.environ, FLOP_KEY_PASSWORD=config.KEYSTORE_PASS.read_text().strip())
+    rpc_url = config.NETWORKS[network]["rpc"]
+    try:
+        bal_before = chain.free_balance(rpc_url, bytes.fromhex(store.get("identity")["pubkey"]))
+    except Exception:  # noqa: BLE001
+        bal_before = None
     started = time.time()
     store.beat("worker", True, f"spending on {route['miner'][:8]} ({route['model']})")
     store.put("activity", {"kind": "session", "miner": route["miner"], "model": route["model"],
@@ -576,23 +661,35 @@ def spend(cfg: dict, network: str) -> None:
                   detail={"route": route})
         defer("spend", 3600)
         return
-    out = proc.stdout.strip()
-    try:
-        result = json.loads(out) if out.startswith("{") else json.loads(out.splitlines()[-1]) if out else {}
-    except json.JSONDecodeError:
-        result = {"raw": out[-2000:]}
+    result = parse_cli_json(proc.stdout)
+    err = parse_cli_json(proc.stderr) if proc.returncode != 0 or not result else {}
     ok = proc.returncode == 0 and not (isinstance(result, dict) and result.get("ok") is False)
     store.put(f"spent:{network}:{day}", done + (1 if ok else 0))
     if not ok:
         bad = store.get("spend:bad_miners", {})
         bad[route["miner"]] = time.time() + 3 * 3600
         store.put("spend:bad_miners", bad)
-    msg = result.get("message") if isinstance(result, dict) else None
+    msg = (result.get("message") if isinstance(result, dict) else None) or err.get("message") or ""
+    reason = None if ok else failure_reason(str(msg) or proc.stderr[-400:])
+    # What the session really cost: balance before minus after (escrow paid + chain fees, or just fees
+    # when the escrow was refunded). Measured, so fee spikes show up.
+    cost = None
+    if bal_before is not None:
+        try:
+            time.sleep(12)  # let the close/timeout land in a block
+            bal_after = chain.free_balance(rpc_url, bytes.fromhex(store.get("identity")["pubkey"]))
+            cost = round(bal_before - bal_after, 4) if bal_after is not None else None
+        except Exception:  # noqa: BLE001
+            cost = None
+    fees = None if cost is None else round(cost - (float(amount) if ok else 0), 4)
     summary = (f"Inference session {'settled' if ok else 'FAILED'} on {route['miner'][:8]} ({route['model']}) "
                f"in {time.time() - started:.0f}s, escrow {amount} FLOP"
-               + ("" if ok or not msg else f": {str(msg)[:160]}"))
+               + (f", cost {cost:.3f} FLOP" if cost is not None else "")
+               + ("" if ok else f": {reason}"))
     store.log(SRC, "spend", summary, ok=ok, network=network,
-              detail={"result": result, "stderr": proc.stderr[-2000:], "prompt": prompt, "route": route})
+              detail={"result": result, "error": err or None, "stderr": proc.stderr[-2000:], "prompt": prompt,
+                      "route": route, "reason": reason, "cost": cost, "fees": fees, "amount": float(amount),
+                      "fee_multiplier": (store.get(f"fees:{network}") or {}).get("multiplier")})
     if ok:
         defer("probe", 30)  # show the new balance right away
     store.put("activity", None)

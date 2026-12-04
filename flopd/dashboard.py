@@ -91,7 +91,7 @@ def sessions(limit: int = 40) -> list[dict]:
                          "ORDER BY id DESC LIMIT 200").fetchall()
     for r in rows:
         summary = r["summary"] or ""
-        if summary.startswith(("Miner relay", "No relayed miner")):
+        if summary.startswith(("Miner relay", "No relayed miner", "Network fees", "Skipped")):
             continue  # nothing was opened
         try:
             detail = json.loads(r["detail"]) if r["detail"] else {}
@@ -103,7 +103,13 @@ def sessions(limit: int = 40) -> list[dict]:
         miner = (re.search(r"'miner': '([^']+)'", route) or [None, None])[1]
         model = (re.search(r"'model': '([^']+)'", route) or [None, None])[1]
         reply = ((detail.get("result") or {}).get("reply") if isinstance(detail.get("result"), dict) else None) or ""
+        reason = detail.get("reason")
+        if not r["ok"] and not reason:  # sessions logged before reasons were recorded
+            from flopd.worker import failure_reason
+            reason = failure_reason(str(detail.get("stderr") or summary))
         out.append({"ts": r["ts"], "ok": bool(r["ok"]), "summary": summary,
+                    "reason": reason, "cost": detail.get("cost"), "fees": detail.get("fees"),
+                    "fee_multiplier": detail.get("fee_multiplier"),
                     "miner": miner or (m and m[1]), "model": model or (m and m[2]),
                     "seconds": int(m[3]) if m else None, "escrow": float(m[4]) if m else None,
                     "prompt": detail.get("prompt"), "reply": reply.strip()[:600]})
@@ -123,6 +129,32 @@ def totals() -> dict:
         first = c.execute("SELECT MIN(ts) FROM events").fetchone()[0]
     t["since"] = first
     return t
+
+
+def pause_info() -> dict | None:
+    """Who last paused or resumed spending, and why."""
+    with store.connect() as c:
+        row = c.execute("SELECT ts, source, summary FROM events WHERE kind='action' AND "
+                        "(summary LIKE 'pause_spend%' OR summary LIKE 'resume_spend%' OR summary LIKE 'Spending %') "
+                        "ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        return None
+    text = row["summary"]
+    reason = text.split(":", 1)[1].strip() if text.startswith(("pause_spend", "resume_spend")) else text
+    return {"ts": row["ts"], "by": row["source"], "reason": reason}
+
+
+def fees(cfg: dict) -> dict:
+    """Latest chain fee multiplier: from the spend check or the probe, whichever is newer."""
+    from flopd.worker import FEE_PER_SESSION_AT_1X
+    gate = store.get("fees:testnet") or {}
+    net = store.get("net:testnet") or {}
+    if net.get("fee_multiplier") is not None and (net.get("checked") or 0) > (gate.get("checked") or 0):
+        gate = {"multiplier": net["fee_multiplier"], "checked": net["checked"]}
+    mult, limit = gate.get("multiplier"), float(cfg.get("max_fee_multiplier") or 0)
+    return {"multiplier": mult, "checked": gate.get("checked"), "limit": limit,
+            "high": bool(mult is not None and limit and mult > limit),
+            "est_session_fees": round(mult * FEE_PER_SESSION_AT_1X, 3) if mult is not None else None}
 
 
 def state() -> dict:
@@ -157,6 +189,9 @@ def state() -> dict:
         "claim": {"busy_count": store.get("claim:busy_count") or 0, "next": store.get("next:claim"),
                   "pending": bool(store.get("claim:pending"))},
         "next_spend": store.get("next:spend"),
+        "fees": fees(cfg),
+        "fee_wait": bool(store.get("spend:fee_wait:testnet")),
+        "pause_info": pause_info(),
         "activity": store.get("activity"),
         "spent_today": store.get(f"spent:testnet:{time.strftime('%Y-%m-%d', time.gmtime())}") or 0,
         "explorer": "https://testnet.flopscan.io",
