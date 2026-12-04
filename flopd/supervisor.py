@@ -245,8 +245,12 @@ Below is the worker's state (JSON). Judge:
 2. alerts: ONLY new things the human must act on now (scoring activated, faucet opened,
    Self tier live, settlements failing, worker down). Do NOT repeat standing facts or
    anything already in previous_alerts; put standing facts in summary. Usually empty.
-3. actions: only "pause_spend" (if sessions are failing repeatedly or funds are draining
-   without settlement), "resume_spend", or "none".
+3. actions: only "pause_spend", "resume_spend", or "none". Pause ONLY when FLOP is actually
+   being lost: the balance falls by more than fees across sessions that did not settle (escrow
+   not refunded), or a settled session returned nothing. Failed sessions that were refused,
+   never opened, or timed out and refunded (TIMED_OUT_REFUNDED, MinerCapacityFullyReserved,
+   miner 500s, no live route, relay 429, no usable offer) are the miners' side and cost only
+   fees: do NOT pause for them, however many. Usually "none".
 4. opportunities: concrete, legitimate ways to earn more (bigger faucet tiers, timing, rule
    changes). You may verify against official sources (flop.finance, ask.flop.finance,
    docs.flop.network, @flop_labs) with web search. Never suggest multiple wallets.
