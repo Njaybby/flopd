@@ -521,13 +521,28 @@ FEE_PER_SESSION_AT_1X = 0.025
 
 def fee_gate(cfg: dict, network: str) -> bool:
     """True when chain fees are normal enough to spend. Logs once when fees go high and once when they recover."""
-    try:
-        mult = chain.fee_multiplier(config.NETWORKS[network]["rpc"])
-    except Exception:  # noqa: BLE001
-        return True  # can't read it: don't block on a flaky RPC
-    if mult is None:
-        return True
     limit = float(cfg.get("max_fee_multiplier") or 0)
+    mult = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(3)
+        try:
+            mult = chain.fee_multiplier(config.NETWORKS[network]["rpc"])
+        except Exception:  # noqa: BLE001
+            continue
+        if mult is not None:
+            break
+    if mult is None:
+        # Never spend blind: the RPC is flakiest when the chain is congested, which is when fees spike.
+        # On 2026-12-07 an unread fee let a session through at ~400x and it burned 10.69 FLOP in fees.
+        if not limit:
+            return True
+        if not store.get(f"spend:fee_unread:{network}"):
+            store.put(f"spend:fee_unread:{network}", True)
+            store.log(SRC, "spend", "Network fees could not be read, so not spending. Retrying every 15 min.",
+                      ok=False, network=network)
+        return False
+    store.put(f"spend:fee_unread:{network}", False)
     high = bool(limit) and mult > limit
     store.put(f"fees:{network}", {"multiplier": mult, "checked": time.time(), "limit": limit, "high": high,
                                    "est_session_fees": round(mult * FEE_PER_SESSION_AT_1X, 3)})

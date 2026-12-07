@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Patch @flop-labs/sdk direct sessions so offer opens work through the Flop Chat miner relay.
 
-Problem (SDK 0.14.1-0.15.0, CLI 0.10.8-0.11.0): after an offer open, `runDirectSession` waits for the miner to
+Problem (SDK 0.14.1-0.16.0, CLI 0.10.8-0.11.1): after an offer open, `runDirectSession` waits for the miner to
 move the channel from PendingAck to Open *before* it POSTs /session/open. Relayed miners only
 spin up a host (and acknowledge) after /session/open, so both sides wait forever, and the offer
 path sets no ack deadline, so the CLI never gives up.
