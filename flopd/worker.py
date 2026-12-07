@@ -505,9 +505,11 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
         if min_escrow is not None and min_escrow > float(cfg["spend_amount_flop"]):
             continue
         settled, timeouts = rel.get("settledCount", 0), rel.get("timeoutCount", 0)
+        if timeouts > settled:
+            continue  # fails more often than it delivers: each try burns fees and ~20 min
         scored.append((r, (settled + 1) / (settled + timeouts + 2)))
     if not scored:
-        store.log(SRC, "spend", "No relayed miner has a usable signed offer right now.", ok=False, network=network)
+        store.log(SRC, "spend", "No relayed miner has a usable signed offer and a good record right now.", ok=False, network=network)
         return None
     r = random.choices([s[0] for s in scored], weights=[s[1] ** 2 for s in scored])[0]
     return {"miner": r["miner"], "model": r["model"], "endpoint": f"{relay}/api/miner-session/{r['miner']}",
