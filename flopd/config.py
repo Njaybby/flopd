@@ -38,6 +38,7 @@ KEYSTORE_PASS = VAR / ".keystore-pass"    # 0600; only the worker reads it
 FLOP_BIN = ROOT / "tools/flop-cli/node_modules/.bin/flop"
 
 FAUCET = "https://faucet.flop.network"
+EXPLORER_API = "https://testnet.flopscan.io/api"
 GATEWAY_HEALTH = "https://api.flop.network/health"
 MCP_HEALTH = "https://mcp.flop.network/health"
 FAQ_URL = "https://ask.flop.finance/docs/network-testnet"
@@ -76,6 +77,8 @@ DEFAULTS: dict = {
     # session can cost more in fees than it pays the miner. 1.0 = normal.
     "max_fee_multiplier": 3,
     "market_every_seconds": 1800,
+    # Refund our own expired, unsettled sessions (their escrow stays locked until we ask for it).
+    "reclaim_every_seconds": 10800,
     "indexer_testnet": None,
     # Cooperative close pays the whole escrow, and the voucher follows what was paid.
     # The faucet refills 10 FLOP/24 h once >= 0.5 FLOP has been spent, so ~9 x 0.9
