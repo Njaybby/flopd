@@ -357,7 +357,14 @@ def refill_ready_at(address: str, agent: dict) -> float:
 
 
 def claim(network: str, status: dict) -> None:
-    if status.get("faucet", {}).get("network") != network:
+    served = status.get("faucet", {}).get("network")
+    if served is None:
+        # The faucet's status didn't load this probe (a blip, not a rule change): probe again and retry
+        # in a few minutes instead of losing an hour while the queue may be freeing up.
+        defer("probe", 60)
+        defer("claim", random.uniform(180, 300))
+        return
+    if served != network:
         store.log(SRC, "claim", f"Skipped claim: faucet serves {status.get('faucet', {}).get('reported')}, not {network}.",
                   ok=False, network=network)
         defer("claim", 3600)
