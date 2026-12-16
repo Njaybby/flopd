@@ -36,14 +36,14 @@ STARTER_SPEND = 0.5  # the faucet's minimum settled spend before a refill
 _stop = False
 
 PROMPTS = [
-    "Explain in three sentences how a payment channel settles.",
-    "Summarize the difference between a validator and a miner in a compute network.",
-    "Write a haiku about verifiable inference.",
-    "List three ways an AI agent can cap its own spending.",
-    "What is an HTLC? Answer in two sentences.",
-    "Give one tip for keeping a private key safe on a server.",
-    "Translate 'compute is food for agents' into French and Spanish.",
-    "Explain proof of inference to a ten year old.",
+    "Explain step by step how a payment channel opens, updates and settles, with a worked example.",
+    "Compare validators and miners in a compute network: duties, costs, rewards and failure modes.",
+    "Explain how verifiable inference works and what each party has to trust. Cover three approaches.",
+    "Describe five ways an AI agent can cap its own spending, with the trade-offs of each.",
+    "Explain how an HTLC works, walk through an atomic swap, and list what can go wrong.",
+    "Write a practical checklist for keeping a private key safe on a server, with a reason for each item.",
+    "Explain how transaction fees adjust under congestion on a blockchain, and how an app should react.",
+    "Explain proof of inference to a ten year old, then again to a software engineer.",
 ]
 
 
@@ -272,6 +272,7 @@ def probe(pub: bytes) -> dict:
         "anonymous_grant": ((limits.get("faucet") or {}).get("anonymous") or {}).get("grantFlop") if isinstance(limits, dict) else None,
         "linked": (limits.get("faucet") or {}).get("linked") if isinstance(limits, dict) else None,
         "agent": (limits.get("faucet") or {}).get("agent") if isinstance(limits, dict) else None,
+        "async_claims": isinstance(chain_info, dict) and chain_info.get("asyncClaims") is True,
         "health": (chain.http_json(f"{config.FAUCET}/health")[1] or {}).get("status"),
     }
     status["gateway"] = {"status": gw.get("status") if isinstance(gw, dict) else "?",
@@ -356,6 +357,82 @@ def refill_ready_at(address: str, agent: dict) -> float:
     return last["ts"] + float(agent.get("cooldownSeconds") or 86400) if last["ts"] else 0
 
 
+RECEIPT = re.compile(r"0x[0-9a-f]{32}")
+
+
+def claim_request(network: str, address: str, path: str, use_async: bool) -> tuple[int, dict] | None:
+    """One step of a signed testnet claim. Returns the faucet's final answer, or None while it's undecided.
+
+    Rules (flop.network/llms.txt and SDK 0.17.2 faucet.js): one claim at a time. With "async" the faucet
+    answers 202 and a receipt, which we poll until the transfer is final. While the outcome is open, or
+    the front door was busy (queue "busy"), repeat the SAME nonce. Sign a new one only after a final answer.
+    """
+    req = store.get("claim:pending")
+    if not req or req.get("address") != address:
+        # D10 agent claim: ed25519 over "flop-faucet-agent/v1|<genesis>|<address>|<nonce>".
+        nonce = str(int(time.time() * 1000))
+        msg = "|".join(["flop-faucet-agent/v1", config.NETWORKS["testnet"]["genesis"], address, nonce])
+        req = {"address": address, "nonce": nonce, "signature": "0x" + sign_bytes(msg.encode()).hex()}
+        store.put("claim:pending", req)
+    receipt = req.get("receipt")
+    if receipt:
+        code, body = chain.faucet_call(f"{config.FAUCET}{path}/status", receipt=receipt)
+    else:
+        data = {k: req[k] for k in ("address", "nonce", "signature")}
+        code, body = chain.faucet_call(f"{config.FAUCET}{path}", data={**data, "async": True} if use_async else data)
+    reason, wait = body.get("reason"), float(body.get("retryAfterSeconds") or 0)
+
+    if code == 202 and RECEIPT.fullmatch(str(body.get("receipt"))) and receipt in (None, body["receipt"]):
+        if not receipt:
+            store.log(SRC, "claim", "Faucet accepted our claim and is sending it. Checking until it's final.", network=network)
+        store.put("claim:busy_count", 0)
+        store.put("claim:pending", {**req, "receipt": body["receipt"], "tries": 0})
+        defer("claim", max(5.0, wait))
+        return None
+
+    if reason == "faucet_busy" and not receipt:
+        # Nothing was paid. queue "busy": the request never reached the faucet, so repeat it as is.
+        # Otherwise its nonce may be recorded as failed: sign a new one.
+        if body.get("queue") != "busy":
+            store.put("claim:pending", None)
+        n = (store.get("claim:busy_count") or 0) + 1
+        store.put("claim:busy_count", n)
+        if n == 1:
+            store.put("claim:busy_since", time.time())
+        # Follow the faucet's own wait (20-30 s) for 90 min, then ease off to every few minutes.
+        wait = max(20.0, wait) + random.uniform(1, 8)
+        if time.time() - (store.get("claim:busy_since") or 0) > 5400:
+            wait = max(wait, random.uniform(150, 240))
+        if n == 1 or n % 60 == 0:
+            store.log(SRC, "claim", f"Faucet queue full (faucet_busy, nothing paid; {n} in a row). Retrying in "
+                      f"~{wait:.0f} s.", ok=False, network=network)
+        defer("claim", wait)
+        return None
+
+    final = body.get("success") is True and body.get("status") in (None, "included", "finalized") if code == 200 else \
+        reason in ("transfer_failed", "transfer_preparation_failed", "signing_held", "low_balance") if receipt is None else \
+        code == 502 and reason == "transfer_failed"
+    if not receipt and 400 <= code < 500 and code != 408:
+        final = True  # a plain refusal: nothing was paid
+    if not final:
+        # Unknown outcome, so never a new nonce. A receipt that stops answering is dropped after a while
+        # and the same signed request is sent again: the faucet returns the same transfer, never a second.
+        tries = req.get("tries", 0) + 1
+        keep = {k: v for k, v in req.items() if k != "receipt" or tries % 10}
+        store.put("claim:pending", {**keep, "tries": tries})
+        if tries == 1 and reason != "faucet_busy" and body.get("queue") != "busy":
+            store.log(SRC, "claim", f"Testnet claim outcome unknown ({code}); checking the same request until it's clear.",
+                      ok=False, network=network)
+        defer("claim", max(wait, 30.0 if receipt else 120.0) + random.uniform(1, 15))
+        return None
+
+    store.put("claim:busy_count", 0)
+    if reason != "daily_cap":  # shared cap: the docs want the same nonce again later
+        store.put("claim:pending", None)
+    body.pop("receipt", None)
+    return code, body
+
+
 def claim(network: str, status: dict) -> None:
     served = status.get("faucet", {}).get("network")
     if served is None:
@@ -383,20 +460,11 @@ def claim(network: str, status: dict) -> None:
         if ready > time.time():  # asking earlier can't pay; it only adds load to a full queue
             defer("claim", ready - time.time() + random.uniform(30, 120))
             return
-        # D10 agent claim (SDK 0.12.1 claimTestnetAgentFunds): ed25519 over
-        # "flop-faucet-agent/v1|<genesis>|<address>|<nonce>" with the recipient key. An unknown outcome
-        # (timeout/5xx) must be retried with the SAME nonce and signature, never a new one.
-        pending = store.get("claim:pending")
-        if pending and pending.get("address") == address:
-            req = pending
-        else:
-            nonce = str(int(time.time() * 1000))
-            msg = "|".join(["flop-faucet-agent/v1", config.NETWORKS["testnet"]["genesis"], address, nonce])
-            req = {"address": address, "nonce": nonce, "signature": "0x" + sign_bytes(msg.encode()).hex()}
-        store.put("claim:pending", req)
-        code, body = chain.http_json(f"{config.FAUCET}{path}", data={k: req[k] for k in ("address", "nonce", "signature")}, timeout=45)
-        if isinstance(body, dict) and body.get("reason") == "low_balance":  # definite refusal: faucet empty
-            store.put("claim:pending", None)
+        answer = claim_request(network, address, path, bool(status.get("faucet", {}).get("async_claims")))
+        if answer is None:
+            return
+        code, body = answer
+        if body.get("reason") == "low_balance":  # definite refusal: faucet empty
             if not store.get("claim:low_balance_logged"):
                 store.put("claim:low_balance_logged", True)
                 store.log(SRC, "claim", "Signed testnet claim accepted as valid, but the faucet is empty. Retrying every 15 min until it's refilled.",
@@ -404,30 +472,6 @@ def claim(network: str, status: dict) -> None:
             defer("claim", max(900, float(body.get("retryAfterSeconds") or 0)) + random.uniform(10, 120))
             return
         store.put("claim:low_balance_logged", False)
-        if isinstance(body, dict) and body.get("reason") == "faucet_busy":
-            # Definite refusal: the claim never reached the faucet and nothing was paid. Per the docs,
-            # wait retryAfterSeconds, then sign a fresh (higher) nonce. The queue frees in bursts, so
-            # retry fairly often with jitter instead of every 30 min with a stale request.
-            store.put("claim:pending", None)
-            wait = max(120.0, float(body.get("retryAfterSeconds") or 0)) + random.uniform(15, 90)
-            n = (store.get("claim:busy_count") or 0) + 1
-            store.put("claim:busy_count", n)
-            if n == 1 or n % 30 == 0:
-                store.log(SRC, "claim", f"Faucet queue full (faucet_busy, nothing paid; {n} in a row). "
-                          f"Retrying with a fresh signature in ~{wait / 60:.0f} min.", ok=False, network=network)
-            defer("claim", wait)
-            return
-        store.put("claim:busy_count", 0)
-        if code == 0 or code >= 500:
-            # Same request per the SDK, but a nonce stuck on 5xx for 3 tries is dropped. The faucet's
-            # per-address 24 h cap makes a fresh signature safe (it can't pay twice).
-            req["tries"] = req.get("tries", 0) + 1
-            store.put("claim:pending", req if req["tries"] < 3 else None)
-            store.log(SRC, "claim", f"Testnet claim outcome unknown ({code}); retrying the same signed request in 30 min.",
-                      ok=False, network=network)
-            defer("claim", 1800)
-            return
-        store.put("claim:pending", None)
     else:
         code, body = chain.http_json(f"{config.FAUCET}{path}", data={"address": address, "client": "flopd"})
     if isinstance(body, dict) and body.get("success"):
@@ -435,6 +479,8 @@ def claim(network: str, status: dict) -> None:
         defer("probe", 30)
         if network == "testnet" and float(body.get("amount") or 0) >= float(agent.get("refillFlop") or 10):
             store.put("claim:last_refill", {"address": address, "ts": time.time()})
+        if network == "testnet":
+            store.put("claim:needs_spend", False)
         if network == "testnet" and not store.get("alerted:testnet_claim_ok"):
             store.put("alerted:testnet_claim_ok", True)
             store.log(SRC, "alert", "First testnet faucet grant received. The wallet has testnet FLOP.", network=network)
@@ -454,6 +500,13 @@ def claim(network: str, status: dict) -> None:
         store.put("alerted:claim_route_changed", True)
         store.log(SRC, "alert", f"Testnet claim route answered ({code}): {str(body)[:240]}. Ask Claude to wire it up.",
                   ok=False, network=network, detail=body)
+    if network == "testnet" and reason == "agent_spend_missing" \
+            and time.time() - (store.get("spend:last_settled") or 0) > 3600:
+        # The refill is ours to unlock with one settled session (see fee_limit). Right after a session
+        # this refusal only means the faucet hasn't seen it finalize yet.
+        store.put("claim:needs_spend", True)
+        # Asking again can't help until a session settles, and spend() books a claim when one does.
+        body["retryAfterSeconds"] = max(6 * 3600, float(body.get("retryAfterSeconds") or 0))
     retry = (body.get("retryAfterSeconds") if isinstance(body, dict) else None) or 3600
     reason = body.get("reason") if isinstance(body, dict) else None
     store.log(SRC, "claim", f"Faucet refused ({code} {reason}): {(body.get('error') if isinstance(body, dict) else body)}",
@@ -531,13 +584,22 @@ def reclaim(cfg: dict, network: str) -> None:
     if code != 200 or not isinstance(rows, list):
         defer("reclaim", 1800)
         return
-    old = (time.time() - 3600) * 1000
+    old = (time.time() - 1500) * 1000  # our sessions last 1200 s; the helper checks the real deadline
     stuck = {r["channelId"]: int(r.get("escrow") or 0) / 1e18 for r in rows
              if r.get("agent") == address and r.get("status") == "open" and r.get("openedAt", old) < old}
     stuck = {k: v for k, v in stuck.items() if v >= 0.05}  # below that the fee isn't worth it
     if not stuck:
         return
-    if not fee_gate(cfg, network):
+    # Small refunds wait for normal fees. A big one is worth getting back sooner, if the fee is a
+    # small part of it.
+    mult, limit = read_fee(network), float(cfg.get("max_fee_multiplier") or 0)
+    high = max(limit, float(cfg.get("max_fee_multiplier_refill") or 0))
+    if limit and (mult is None or mult > high):
+        defer("reclaim", 1800)
+        return
+    fee = (mult or 0) * FEE_PER_SESSION_AT_1X
+    stuck = {k: v for k, v in stuck.items() if v > (fee if not limit or mult <= limit else 4 * fee)}
+    if not stuck:
         defer("reclaim", 1800)
         return
     info = channel_helper("inspect", network, address, *stuck)
@@ -573,10 +635,42 @@ def session_gap(per_day: int, done: int, now: float | None = None) -> float:
     return max(600.0, gap * random.uniform(0.6, 1.0))
 
 
+def recent_record(miner: str) -> dict | None:
+    """How a miner's latest sessions ended for all customers, from FLOPScan. None if it can't be read.
+
+    Lifetime totals hide a miner that broke today: on 2026-12-16 one with 51% lifetime had settled 30%
+    of its last 50, while others near 64% had settled 94%.
+    """
+    code, body = chain.http_json(f"{config.EXPLORER_API}/compute-channels?miner={miner}&limit=100", timeout=30)
+    rows = body.get("data") if isinstance(body, dict) else None
+    if code != 200 or not isinstance(rows, list):
+        return None
+    now = time.time() * 1000
+    ended = []
+    for r in rows:
+        if r.get("miner") != miner:
+            continue
+        if r.get("status") != "open":
+            ended.append((r.get("updatedAt") or 0, r.get("status") == "settled"))
+        elif now - (r.get("openedAt") or now) > 5400_000:  # long overdue and nobody asked for the refund yet
+            ended.append((r["openedAt"] + 5400_000, False))
+    ended.sort(reverse=True)
+    last = [ok for _, ok in ended[:50]]
+    return {"finished": len(last), "rate": sum(last) / len(last) if last else 0.0, "failed_last_10": last[:10].count(False),
+            "paid_min_ago": min(((now - ts) / 60_000 for ts, ok in ended if ok), default=None)}
+
+
+def good_record(rec: dict, min_rate: float) -> bool:
+    """Proven right now: settles for nearly everyone, no recent failure, and paid within the hour."""
+    return rec["finished"] >= 10 and rec["rate"] >= min_rate and rec["failed_last_10"] == 0 \
+        and rec["paid_min_ago"] is not None and rec["paid_min_ago"] <= 60
+
+
 def pick_relay_route(cfg: dict, network: str) -> dict | None:
-    """Choose a live miner from the Flop Chat relay, weighted by its on-chain settle record.
+    """Choose a live miner from the Flop Chat relay by how its latest sessions ended.
 
     Returns None when there is nothing to use, or {"full": True} when every good miner is full.
+    "proven" is False when FLOPScan was down and only the lifetime record could be checked.
 
     The relay only lists miners it can forward a wallet session to; we never pick a miner we control.
     """
@@ -600,7 +694,7 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
         return None
     indexer = cfg.get(f"indexer_{network}") or config.NETWORKS[network].get("indexer")
     bad = store.get("spend:bad_miners", {})
-    scored = []
+    scored, records, min_rate = [], {}, float(cfg.get("miner_min_settle_rate") or 0)
     for r in routes:
         if bad.get(r["miner"], 0) > time.time():
             continue
@@ -618,10 +712,24 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
         settled, timeouts = rel.get("settledCount", 0), rel.get("timeoutCount", 0)
         if timeouts > settled:
             continue  # fails more often than it delivers: each try burns fees and ~20 min
-        scored.append((r, (settled + 1) / (settled + timeouts + 2)))
+        rate = (settled + 1) / (settled + timeouts + 2)
+        if min_rate:
+            if r["miner"] not in records:
+                records[r["miner"]] = recent_record(r["miner"])
+            rec = records[r["miner"]]
+            if rec and not good_record(rec, min_rate):
+                continue
+            rate = rec["rate"] if rec else rate
+        scored.append((r, rate))
+    if any(records.get(r["miner"]) for r, _ in scored):  # prefer miners whose recent record we could read
+        scored = [s for s in scored if records.get(s[0]["miner"])]
     if not scored:
-        store.log(SRC, "spend", "No relayed miner has a usable signed offer and a good record right now.", ok=False, network=network)
-        return None
+        if not store.get("spend:no_good_logged"):
+            store.put("spend:no_good_logged", True)
+            store.log(SRC, "spend", f"None of the {len(routes)} miners on the relay has a good enough recent record. "
+                      "Checking again every 10 min.", ok=False, network=network)
+        return {"none_good": True}
+    store.put("spend:no_good_logged", False)
     # Opening on a full miner fails and still costs a fee, so ask the chain first. No answer = try anyway.
     room = channel_helper("capacity", network, *sorted({s[0]["miner"] for s in scored})).get("miners", {})
     free = [s for s in scored if room.get(s[0]["miner"], {}).get("fits") is not False]
@@ -635,7 +743,14 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
     scored = free
     r = random.choices([s[0] for s in scored], weights=[s[1] ** 2 for s in scored])[0]
     return {"miner": r["miner"], "model": r["model"], "endpoint": f"{relay}/api/miner-session/{r['miner']}",
-            "indexer": indexer or ""}
+            "indexer": indexer or "", "proven": bool(records.get(r["miner"]))}
+
+
+def large_amount(cfg: dict, bal: float, margin: float) -> float:
+    """FLOP for a large session, or 0 if the balance can't cover one and still leave keep_free_flop."""
+    low, top = float(cfg.get("spend_large_min_flop") or 0), float(cfg.get("spend_large_max_flop") or 0)
+    room = bal - margin - max(float(cfg.get("keep_free_flop") or 0), float(cfg["keep_reserve_flop"]))
+    return int(min(top, room) * 100) / 100 if top and room >= low and top >= low else 0.0
 
 
 # Rough FLOP of chain fees one session pays (open + close/timeout) per 1x of fee multiplier,
@@ -643,10 +758,16 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
 FEE_PER_SESSION_AT_1X = 0.025
 
 
-def fee_gate(cfg: dict, network: str) -> bool:
-    """True when chain fees are normal enough to spend. Logs once when fees go high and once when they recover."""
+def fee_limit(cfg: dict, network: str = "testnet") -> float:
+    """Highest fee multiplier we accept now: more while one settled session would unlock the faucet refill."""
     limit = float(cfg.get("max_fee_multiplier") or 0)
-    mult = None
+    if limit and network == "testnet" and store.get("claim:needs_spend"):
+        limit = max(limit, float(cfg.get("max_fee_multiplier_refill") or 0))
+    return limit  # 0 = no limit
+
+
+def read_fee(network: str) -> float | None:
+    """The chain's current fee multiplier, or None if it can't be read."""
     for attempt in range(3):
         if attempt:
             time.sleep(3)
@@ -655,7 +776,21 @@ def fee_gate(cfg: dict, network: str) -> bool:
         except Exception:  # noqa: BLE001
             continue
         if mult is not None:
-            break
+            return mult
+    return None
+
+
+def session_fee(cost: float | None, mult: float | None) -> float:
+    """Fees to count against the daily budget: what we measured, capped by the estimate, because a
+    failed session's cost can include an escrow that comes back later."""
+    est = (mult or 1) * FEE_PER_SESSION_AT_1X
+    return est if cost is None else min(max(cost, 0), est)
+
+
+def fee_gate(cfg: dict, network: str) -> bool:
+    """True when chain fees are low enough to spend. Logs once when fees go high and once when they recover."""
+    limit = fee_limit(cfg, network)
+    mult = read_fee(network)
     if mult is None:
         # Never spend blind: the RPC is flakiest when the chain is congested, which is when fees spike.
         # On 2026-12-07 an unread fee let a session through at ~400x and it burned 10.69 FLOP in fees.
@@ -746,21 +881,33 @@ def spend(cfg: dict, network: str) -> None:
     done = store.get(f"spent:{network}:{day}", 0)
     if done >= cfg["spend_sessions_per_day"]:
         return
+    if not fee_gate(cfg, network):
+        defer("spend", 900)
+        return
+    mult = (store.get(f"fees:{network}") or {}).get("multiplier")
+    est_fee = (mult or 1) * FEE_PER_SESSION_AT_1X
+    budget, fees_today = float(cfg.get("max_daily_fees_flop") or 0), store.get(f"fees_paid:{network}:{day}", 0)
+    if budget and fees_today + est_fee > budget:
+        if not store.get(f"spend:fee_budget_logged:{day}"):
+            store.put(f"spend:fee_budget_logged:{day}", True)
+            store.log(SRC, "spend", f"About {fees_today:.2f} FLOP went to fees today and the next session could take "
+                      f"{est_fee:.2f} more, over the {budget:g} FLOP daily fee budget. Waiting for lower fees or tomorrow.",
+                      ok=False, network=network)
+        defer("spend", 1800)
+        return
     bal = store.get(f"net:{network}", {}).get("balance") or 0
     amount = str(cfg["spend_amount_flop"])
-    if bal - float(amount) - 0.1 < cfg["keep_reserve_flop"] and bal >= STARTER_SPEND + 0.2:
+    margin = max(0.1, est_fee)  # chain fees come out of the balance too
+    if bal - float(amount) - margin < cfg["keep_reserve_flop"] and bal >= STARTER_SPEND + 0.1 + margin:
         # Starter rule: a new wallet only gets 1 FLOP, and the 10 FLOP refill needs >= 0.5 FLOP of
         # settled spend first. A 0.5 session (plus ~0.1 fees) is the smallest step that unlocks it.
         amount = f"{STARTER_SPEND}"
-    elif bal - float(amount) - 0.1 < cfg["keep_reserve_flop"]:
+    elif bal - float(amount) - margin < cfg["keep_reserve_flop"]:
         if not store.get(f"spend:low_logged:{day}"):
             store.put(f"spend:low_logged:{day}", True)
             store.log(SRC, "spend", f"Skipped: balance {bal:.4f} would drop under reserve. Waiting for the refill.",
                       ok=False, network=network)
         defer("spend", 3600)
-        return
-    if not fee_gate(cfg, network):
-        defer("spend", 900)
         return
     if relay_mode:
         route = pick_relay_route(cfg, network)
@@ -770,13 +917,22 @@ def spend(cfg: dict, network: str) -> None:
         if route.get("full"):
             retry_soon()
             return
+        if route.get("none_good"):
+            defer("spend", random.uniform(540, 660))  # the relay's list changes; it allows few requests
+            return
     else:
         route = {"miner": cfg["spend_miner"], "endpoint": cfg["spend_endpoint"], "model": cfg["spend_model"],
                  "indexer": cfg.get(f"indexer_{network}") or config.NETWORKS[network].get("indexer") or ""}
+    # Small test session first; large ones once it settled, and only on a miner proven right now.
+    tested = bool(store.get("spend:tested"))
+    big = large_amount(cfg, bal, margin) if tested and route.get("proven") else 0
+    if big > float(amount):
+        amount = f"{big:g}"
     prompt = random.choice(PROMPTS)
     fill = {"flop": str(config.FLOP_BIN), "network": network, "keystore": str(config.KEYSTORE),
             "miner": route["miner"], "endpoint": route["endpoint"], "model": route["model"],
-            "indexer": route["indexer"], "amount": amount, "prompt": prompt}
+            "indexer": route["indexer"], "amount": amount, "prompt": prompt,
+            "max_tokens": "512" if tested else "128"}
     argv = [a.format(**fill) for a in cfg["spend_command"]]
     env = dict(os.environ, FLOP_KEY_PASSWORD=config.KEYSTORE_PASS.read_text().strip())
     rpc_url = config.NETWORKS[network]["rpc"]
@@ -798,6 +954,9 @@ def spend(cfg: dict, network: str) -> None:
         bad[route["miner"]] = time.time() + 6 * 3600
         store.put("spend:bad_miners", bad)
         store.put("activity", None)
+        store.put("spend:tested", False)
+        defer("reclaim", 600)
+        store.put(f"fees_paid:{network}:{day}", round(fees_today + session_fee(None, mult), 4))
         store.log(SRC, "spend", f"Session on {route['miner'][:8]} timed out after {cfg['spend_timeout_seconds']}s. "
                   "The channel may still settle; check FLOPScan before assuming a loss.", ok=False, network=network,
                   detail={"route": route})
@@ -814,6 +973,9 @@ def spend(cfg: dict, network: str) -> None:
         bad = store.get("spend:bad_miners", {})
         bad[route["miner"]] = time.time() + (1200 if full else 3 * 3600)
         store.put("spend:bad_miners", bad)
+        if not full:
+            store.put("spend:tested", False)
+            defer("reclaim", 1800)  # if the escrow is stuck, ask for it back once the session expired
     # What the session really cost: balance before minus after (escrow paid + chain fees, or just fees
     # when the escrow was refunded). Measured, so fee spikes show up.
     cost = None
@@ -825,6 +987,7 @@ def spend(cfg: dict, network: str) -> None:
         except Exception:  # noqa: BLE001
             cost = None
     fees = None if cost is None else round(cost - (float(amount) if ok else 0), 4)
+    store.put(f"fees_paid:{network}:{day}", round(fees_today + session_fee(fees, mult), 4))
     summary = (f"Inference session {'settled' if ok else 'FAILED'} on {route['miner'][:8]} ({route['model']}) "
                f"in {time.time() - started:.0f}s, escrow {amount} FLOP"
                + (f", cost {cost:.3f} FLOP" if cost is not None else "")
@@ -837,6 +1000,8 @@ def spend(cfg: dict, network: str) -> None:
         defer("probe", 30)  # show the new balance right away
     store.put("activity", None)
     if ok and network == "testnet":
+        store.put("spend:last_settled", time.time())
+        store.put("claim:needs_spend", False)  # unlocked: back to the normal fee limit
         # The 10 FLOP refill unlocks once >= 0.5 FLOP has paid a miner. Ask soon, but let the
         # settlement finalize first. The faucet's own 24 h cap stops any double grant.
         agent = (store.get("status") or {}).get("faucet", {}).get("agent") or {}
@@ -849,6 +1014,13 @@ def spend(cfg: dict, network: str) -> None:
         retry_soon()
         return
     store.put("spend:quick_retries", 0)
+    if ok:
+        store.put("spend:tested", True)
+        left = bal - float(amount) - margin
+        if route.get("proven") and large_amount(cfg, left, margin):
+            # Enough for another large session: fees can jump within the hour, so don't wait.
+            defer("spend", random.uniform(300, 600))
+            return
     defer("spend", session_gap(cfg["spend_sessions_per_day"], done + 1) if ok else 1800)
 
 
@@ -900,7 +1072,10 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             store.log(SRC, "error", f"Loop error: {e}", ok=False)
             store.beat("worker", False, str(e)[:200])
-        for _ in range(int(cfg["loop_seconds"])):
+        nap = int(cfg["loop_seconds"])
+        if store.get("claim:pending") or store.get("claim:busy_count"):  # a claim is under way: keep its pace
+            nap = min(nap, max(5, int(store.get("next:claim", 0) - time.time()) + 1))
+        for _ in range(nap):
             if _stop:
                 break
             time.sleep(1)

@@ -66,16 +66,23 @@ DEFAULTS: dict = {
     "spend_endpoint": "",
     "spend_relay": "https://chat.flop.network",
     "spend_model": "",  # empty: any model the relay offers
+    # {max_tokens}: 128 for a test session, else 512. Sessions last 20 min, so much longer answers
+    # could run out of time on slow miners.
     "spend_command": ["{flop}", "--network", "{network}", "--rpc-timeout", "120000",
                       "--keystore", "{keystore}", "--password-env", "FLOP_KEY_PASSWORD",
                       "session", "run", "--miner", "{miner}", "--endpoint", "{endpoint}",
                       "--model", "{model}", "--indexer", "{indexer}", "--prompt", "{prompt}",
-                      "--max-flop", "{amount}", "--max-duration", "1200", "--max-tokens", "256",
+                      "--max-flop", "{amount}", "--max-duration", "1200", "--max-tokens", "{max_tokens}",
                       "--via", "offer", "--json"],
     "spend_timeout_seconds": 1500,
-    # Skip sessions while chain fees are congested: above this multiple of the normal fee, one
-    # session can cost more in fees than it pays the miner. 1.0 = normal.
-    "max_fee_multiplier": 3,
+    # Skip sessions while chain fees are congested. 1.0 = normal; a settled session costs about
+    # 0.012 FLOP in fees per 1x (measured), so ~0.18 FLOP at 15x. The chain caps the multiplier at 100x.
+    "max_fee_multiplier": 15,
+    # Higher limit while the faucet refuses our refill for lack of a recent settled session: one
+    # session at 40x costs ~0.5 FLOP in fees and unlocks 10. The FLOP CLI itself refuses above 50x.
+    "max_fee_multiplier_refill": 40,
+    # Most FLOP to lose to session fees per UTC day. Sessions that fail still pay fees and are retried.
+    "max_daily_fees_flop": 3,
     "market_every_seconds": 1800,
     # Refund our own expired, unsettled sessions (their escrow stays locked until we ask for it).
     "reclaim_every_seconds": 10800,
@@ -84,6 +91,14 @@ DEFAULTS: dict = {
     # The faucet refills 10 FLOP/24 h once >= 0.5 FLOP has been spent, so ~9 x 0.9
     # (plus ~0.06 fees each) uses the daily refill without dipping into the reserve.
     "spend_amount_flop": "0.9",
+    # Chain fees are per session, so bigger sessions waste less. After a session at spend_amount_flop
+    # settles, use min..max FLOP per session while the balance allows it and still leaves
+    # keep_free_flop. Any failure goes back to one small test session first. Max 0 = always small.
+    "spend_large_min_flop": 3.0,
+    "spend_large_max_flop": 4.75,
+    "keep_free_flop": 2.5,
+    # Only use miners whose recent record (all customers, from FLOPScan) is this good.
+    "miner_min_settle_rate": 0.9,  # of the last 50 finished sessions, with no failure in the last 10
     "spend_sessions_per_day": 9,
     "keep_reserve_flop": 0.5,
     # Supervisors

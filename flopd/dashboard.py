@@ -146,12 +146,12 @@ def pause_info() -> dict | None:
 
 def fees(cfg: dict) -> dict:
     """Latest chain fee multiplier: from the spend check or the probe, whichever is newer."""
-    from flopd.worker import FEE_PER_SESSION_AT_1X
+    from flopd.worker import FEE_PER_SESSION_AT_1X, fee_limit
     gate = store.get("fees:testnet") or {}
     net = store.get("net:testnet") or {}
     if net.get("fee_multiplier") is not None and (net.get("checked") or 0) > (gate.get("checked") or 0):
         gate = {"multiplier": net["fee_multiplier"], "checked": net["checked"]}
-    mult, limit = gate.get("multiplier"), float(cfg.get("max_fee_multiplier") or 0)
+    mult, limit = gate.get("multiplier"), fee_limit(cfg)
     return {"multiplier": mult, "checked": gate.get("checked"), "limit": limit,
             "high": bool(mult is not None and limit and mult > limit),
             "est_session_fees": round(mult * FEE_PER_SESSION_AT_1X, 3) if mult is not None else None}
@@ -226,7 +226,7 @@ def supervisor_ops(ops) -> int:
             if op["key"] == "paused_spend":
                 value = bool(value)
             store.put(op["key"], value)
-        elif kind == "beat" and op.get("component") in SUP_SOURCES:
+        elif kind == "beat" and op.get("component") in SUP_SOURCES | {"xwatch"}:
             store.beat(op["component"], bool(op.get("ok", True)), str(op.get("note", ""))[:300])
         elif kind == "log" and op.get("source") in SUP_SOURCES and op.get("kind") in SUP_KINDS:
             store.log(op["source"], op["kind"], str(op.get("summary", ""))[:2000], ok=bool(op.get("ok", True)),

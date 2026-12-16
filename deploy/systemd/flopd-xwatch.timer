@@ -1,5 +1,5 @@
 [Unit]
-Description=Grok X watch every 3h
+Description=flopd X watch every 3h
 
 [Timer]
 OnCalendar=*-*-* 00/3:20:00

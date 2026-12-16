@@ -5,7 +5,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@flop-labs/cli": "0.11.1"
+    "@flop-labs/cli": "0.12.2"
   },
   "private": true
 }

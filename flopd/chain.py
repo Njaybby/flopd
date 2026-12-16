@@ -7,7 +7,7 @@ import json
 import re
 import html
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 UA = "flopd/0.1"
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -42,6 +42,42 @@ def http_json(url: str, **kw):
         return status, json.loads(text)
     except json.JSONDecodeError:
         return status, {"raw": text[:500]}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def faucet_call(url: str, *, data: dict | None = None, receipt: str | None = None, timeout: float = 45):
+    """POST a claim, or read a claim's status with its receipt. Returns (status, json dict).
+
+    Never follows a redirect, so the receipt can't leak to another host. A Retry-After header is
+    copied into "retryAfterSeconds" when the body doesn't carry one.
+    """
+    headers = {"User-Agent": UA, "Content-Type": "application/json", "Accept": "application/json"}
+    if receipt:
+        headers["Authorization"] = f"Bearer {receipt}"
+    req = Request(url, data=json.dumps(data).encode() if data is not None else None,
+                  method="POST" if data is not None else "GET", headers=headers)
+    try:
+        try:
+            with build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+                code, text, retry = r.status, r.read(20_000), r.headers.get("Retry-After")
+        except HTTPError as e:
+            code, text, retry = e.code, e.read(20_000), e.headers.get("Retry-After")
+    except (URLError, TimeoutError, OSError) as e:
+        return 0, {"error": f"network error: {e}"}
+    text = text.decode("utf-8", "replace")
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError:
+        body = None
+    if not isinstance(body, dict):
+        body = {"error": "unreadable answer from the faucet", "raw": text[:200]}
+    if not body.get("retryAfterSeconds") and (retry or "").isdigit():
+        body["retryAfterSeconds"] = int(retry)
+    return code, body
 
 
 def rpc(endpoint: str, method: str, params: list | None = None):

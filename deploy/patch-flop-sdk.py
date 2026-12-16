@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Patch @flop-labs/sdk direct sessions so offer opens work through the Flop Chat miner relay.
 
-Problem (SDK 0.14.1-0.16.0, CLI 0.10.8-0.11.1): after an offer open, `runDirectSession` waits for the miner to
+Problem (SDK 0.14.1-0.17.2, CLI 0.10.8-0.12.2): after an offer open, `runDirectSession` waits for the miner to
 move the channel from PendingAck to Open *before* it POSTs /session/open. Relayed miners only
 spin up a host (and acknowledge) after /session/open, so both sides wait forever, and the offer
 path sets no ack deadline, so the CLI never gives up.
@@ -76,11 +76,17 @@ EDITS = [
 
 TRANSPORT = TARGET.with_name("transport-http.js")
 SIGN_MARK = "/* flopd-patch: sign-session-path */"
-SIGN_OLD = '...requestHeaders?.("POST", new URL(url).pathname, encoded) },'
 # Through a relay the URL path is /api/miner-session/<miner>/session/x, but the miner verifies the
 # signature over /session/x (what chat.flop.network signs). Sign only the /session/... suffix.
-SIGN_NEW = ('...requestHeaders?.("POST", ' + SIGN_MARK + ' ((p) => p.slice(Math.max(p.lastIndexOf("/session/"), 0)))'
-            '(new URL(url).pathname), encoded) },')
+SIGN_PATH = SIGN_MARK + ' ((p) => p.slice(Math.max(p.lastIndexOf("/session/"), 0)))(new URL(url).pathname)'
+SIGN_EDITS = [
+    # SDK 0.17.x
+    ("    const path = new URL(url).pathname;\n    const authorization = ",
+     f"    const path = {SIGN_PATH};\n    const authorization = "),
+    # SDK 0.14.1-0.16.0
+    ('...requestHeaders?.("POST", new URL(url).pathname, encoded) },',
+     f'...requestHeaders?.("POST", {SIGN_PATH}, encoded) }},'),
+]
 
 
 def patch_transport() -> int:
@@ -88,11 +94,12 @@ def patch_transport() -> int:
     if SIGN_MARK in text:
         print("transport already patched")
         return 0
-    if text.count(SIGN_OLD) != 1:
+    hits = [(old, new) for old, new in SIGN_EDITS if text.count(old) == 1]
+    if len(hits) != 1:
         print("transport anchor not found exactly once (SDK changed?)", file=sys.stderr)
         return 2
     TRANSPORT.with_suffix(".js.orig").write_text(text, encoding="utf-8")
-    TRANSPORT.write_text(text.replace(SIGN_OLD, SIGN_NEW), encoding="utf-8")
+    TRANSPORT.write_text(text.replace(*hits[0]), encoding="utf-8")
     print("patched", TRANSPORT)
     return 0
 

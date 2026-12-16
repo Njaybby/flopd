@@ -215,6 +215,12 @@ Settings live in `flopd/var/config.json` (create it if it's missing). Only add w
 | `spend_amount_flop` | `"0.9"` | FLOP paid per session (vouchers follow what's paid) |
 | `spend_sessions_per_day` | `9` | Sessions per UTC day. 9 × 0.9 plus fees fits the daily 10 FLOP refill |
 | `keep_reserve_flop` | `0.5` | Never spend below this |
+| `spend_large_min_flop` / `spend_large_max_flop` | `3` / `4.75` | Session size once a small one has settled and the balance allows it. Set the max to `0` to always use `spend_amount_flop` |
+| `keep_free_flop` | `2.5` | Large sessions always leave at least this much |
+| `miner_min_settle_rate` | `0.9` | Only use miners that settled this share of their last 50 sessions (and none failed in the last 10). `0` turns the check off |
+| `max_fee_multiplier` | `15` | Wait while network fees are above this many times normal (a settled session costs about 0.012 FLOP per 1×) |
+| `max_fee_multiplier_refill` | `40` | The limit used instead while the faucet wants one more settled session before it pays the next refill |
+| `max_daily_fees_flop` | `3` | Most FLOP to lose to session fees per UTC day, failed sessions included (estimated) |
 | `auto_update` | `true` | Self-update from GitHub every ~6 h |
 | `update_every_seconds` | `21600` | How often to check for updates |
 | `dashboard_port` | `8787` | Dashboard port (always only on this computer) |
@@ -247,7 +253,7 @@ How the pieces fit, and how fixes reach people:
 
 - **Ship a fix:** commit to `main` and push. Every install fast-forwards within ~6 h (`update_check` in `flopd/worker.py`), runs `npm ci` if `tools/flop-cli/package*.json` changed, re-applies `deploy/patch-flop-sdk.py`, refreshes systemd units if `deploy/systemd/` or `deploy/install.sh` changed, restarts the dashboard, and exits so systemd restarts the worker on the new code. Keep `main` working: a broken push reaches everyone.
 - **Never commit** anything from `flopd/var/`, `*.pem`, keystores or passwords (`.gitignore` blocks the usual names).
-- **FLOP CLI** is pinned in `tools/flop-cli/package.json` + lock. The SDK patch in `deploy/patch-flop-sdk.py` targets SDK 0.16.0 (CLI 0.11.1; it also fits 0.14.1-0.15.0): it signs relay requests over the `/session/…` path the miner verifies, and notifies the miner right after an offer open so sessions don't hang at PendingAck. When you bump the CLI, re-check the patch anchors (`python3 deploy/patch-flop-sdk.py` says if they moved).
+- **FLOP CLI** is pinned in `tools/flop-cli/package.json` + lock. The SDK patch in `deploy/patch-flop-sdk.py` targets SDK 0.17.2 (CLI 0.12.2; it also fits 0.14.1-0.16.0): it signs relay requests over the `/session/…` path the miner verifies, and notifies the miner right after an offer open so sessions don't hang at PendingAck. When you bump the CLI, re-check the patch anchors (`python3 deploy/patch-flop-sdk.py` says if they moved).
 - **Wallet:** `flopd/var/agent-keystore.json` (any Polkadot JSON keystore: sr25519 or ed25519) + `flopd/var/.keystore-pass`. The worker signs faucet claims through `flopd/signer.mjs` (the CLI's own @polkadot keyring) and passes the keystore to `flop session run` for payments. No key material passes through Python or argv.
 - **Layout:** `flopd/worker.py` (the loop: probe, claim, spend, market, docs, update), `flopd/dashboard.py` + `flopd/static/index.html` (local dashboard and API), `flopd/supervisor.py` (optional Claude/Grok reviewers), `deploy/wallet.py` (wallet setup), `setup.sh`, `flopctl`.
 - The original Technocore DID starter docs are in [docs/technocore-starter.md](docs/technocore-starter.md).
