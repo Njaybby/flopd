@@ -238,14 +238,17 @@ testnet block 448,897 (30 Nov 2026) per the faucet's rewardGuidance and @flop_la
 FAQ and flop.finance/testnet pages saying "unscored" are stale. The worker pays independent
 miners through the official Flop Chat relay (chat.flop.network/api/miner-session/<miner>),
 which only lists miners we do not control; spend_miner "relay" means it picks one per session.
-Escrow is paid in full on cooperative close, so balance drops of about spend_amount_flop + fees
+Escrow is paid in full on cooperative close, so balance drops of about spend_session_flop (or the
+miner's minimum, or spend_unlock_flop once per faucet cycle) + fees
 per settled session are expected. A settled session costs ~0.012 FLOP in fees per 1x of the chain fee
 multiplier (a timeout about double). The worker waits while the multiplier is above max_fee_multiplier,
 or above max_fee_multiplier_refill while the faucet refuses a refill (agent_spend_missing) until one
 more session settles, and it stops at max_daily_fees_flop per day. Waiting for fees is by design, not
-a fault. After one small settled session it uses larger ones (spend_large_min_flop to
-spend_large_max_flop) a few minutes apart while the balance allows, so drops of up to ~5 FLOP per
-settled session are expected. It only uses miners that settled >= 90% of their last 50 sessions.
+a fault. Since 16 Dec 2026 (runtime 1014057) a session's voucher is compute used (aggregateGn) x 2e-8,
+not FLOP paid, for every account. So about 0.001-0.012 units per settled session is normal, not a
+loss and no reason to pause. A failed session's escrow stays locked until its ~45 min lifetime ends and
+the worker asks for the refund (it checks every 3 h), so an escrow of up to 0.5 FLOP still missing
+within 6 h is not a loss. It only uses miners that settled >= 60% of their last 20 sessions.
 After agent_spend_missing it stops claiming until a session settles. Haiku and Grok run every 3 h,
 so only the worker and dashboard heartbeats count toward the 20-min staleness rule.
 

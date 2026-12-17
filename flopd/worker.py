@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -32,19 +33,66 @@ from . import chain, config, store
 
 SRC = "worker"
 QUICK_RETRIES = 4  # how many times in a row to retry soon when miners are full
-STARTER_SPEND = 0.5  # the faucet's minimum settled spend before a refill
 _stop = False
 
-PROMPTS = [
-    "Explain step by step how a payment channel opens, updates and settles, with a worked example.",
-    "Compare validators and miners in a compute network: duties, costs, rewards and failure modes.",
-    "Explain how verifiable inference works and what each party has to trust. Cover three approaches.",
-    "Describe five ways an AI agent can cap its own spending, with the trade-offs of each.",
-    "Explain how an HTLC works, walk through an atomic swap, and list what can go wrong.",
-    "Write a practical checklist for keeping a private key safe on a server, with a reason for each item.",
-    "Explain how transaction fees adjust under congestion on a blockchain, and how an app should react.",
-    "Explain proof of inference to a ten year old, then again to a software engineer.",
+# What each session asks. The question goes with real reading material: public FLOP docs and interfaces
+# that ship with the CLI, a different excerpt every time.
+TASKS = [
+    "Review this material as a careful engineer. List unclear or risky parts, quote each one, and suggest a fix.",
+    "Write a practical guide to this material for a developer new to the project, with examples.",
+    "Explain how the parts described here work together, then list the mistakes a new user is likely to make.",
+    "Write a detailed test plan for what is described here: normal cases, edge cases and failure cases.",
+    "Summarize this material section by section, then list the open questions it leaves and how to answer each.",
+    "Find the limits, deadlines and costs mentioned here. Explain what each one protects against.",
 ]
+ANSWER_TOKENS = 2048
+CHARS_PER_TOKEN = 3.6  # these docs, qwen3 tokenizer; only used for sizing
+MAX_READING_TOKENS = 14_000
+START_GN, MIN_GN = 120_000, 50_000  # 50-200k is what most customers' sessions use, and settles in ~6 min
+
+
+def total_tokens(gn: float, model: str) -> float:
+    """Tokens (prompt + answer) that add up to about gn compute units on this model.
+
+    Fits the SDK's meter (flop-meter.js) within a few percent for dense models:
+    gn = billions of parameters x (2 x tokens + 3e-5 x tokens^2).
+    """
+    size = re.search(r"(\d+(?:\.\d+)?)b\b", model.lower())
+    params = float(size.group(1)) if size else 32.0
+    return ((4 + 1.2e-4 * gn / max(params, 0.5)) ** 0.5 - 2) / 6e-5
+
+
+def make_prompt(gn: float, model: str) -> str:
+    """A question plus enough real reading material for a session of about gn compute units."""
+    task = random.choice(TASKS)
+    tokens = min(max(total_tokens(gn, model) - ANSWER_TOKENS, 300), MAX_READING_TOKENS)
+    room = int(tokens * CHARS_PER_TOKEN)
+    base = config.ROOT / "tools/flop-cli/node_modules/@flop-labs"
+    files = [p for pat in ("*/*.md", "*/dist/**/*.d.ts") for p in base.glob(pat)]
+    random.shuffle(files)
+    parts = []
+    for p in files:
+        if room < 400:
+            break
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if len(text) < 1500:
+            continue
+        start = text.rfind("\n", 0, random.randrange(max(1, len(text) - room))) + 1 if len(text) > room else 0
+        piece = text[start:start + min(room, 24_000)]
+        parts.append(f"--- {p.relative_to(base)} ---\n{piece}")
+        room -= len(piece)
+    return task + ("\n\n" + "\n\n".join(parts) if parts else " Topic: payment channels for AI inference.")
+
+
+def session_gn(cfg: dict, miner: str) -> float:
+    """Compute to ask of this miner: grows while it settles, halves when a session fails."""
+    return min((store.get("spend:gn") or {}).get(miner, START_GN), float(cfg["spend_max_gn"]))
+
+
+def note_gn(miner: str, factor: float) -> None:
+    sizes = store.get("spend:gn") or {}
+    sizes[miner] = min(max(sizes.get(miner, START_GN) * factor, MIN_GN), 5_000_000)
+    store.put("spend:gn", sizes)
 
 
 def _handle(sig, _frm):
@@ -584,7 +632,7 @@ def reclaim(cfg: dict, network: str) -> None:
     if code != 200 or not isinstance(rows, list):
         defer("reclaim", 1800)
         return
-    old = (time.time() - 1500) * 1000  # our sessions last 1200 s; the helper checks the real deadline
+    old = (time.time() - 2100) * 1000  # our sessions last 1200 blocks, ~45 min; the helper checks the real deadline
     stuck = {r["channelId"]: int(r.get("escrow") or 0) / 1e18 for r in rows
              if r.get("agent") == address and r.get("status") == "open" and r.get("openedAt", old) < old}
     stuck = {k: v for k, v in stuck.items() if v >= 0.05}  # below that the fee isn't worth it
@@ -646,23 +694,26 @@ def recent_record(miner: str) -> dict | None:
     if code != 200 or not isinstance(rows, list):
         return None
     now = time.time() * 1000
-    ended = []
+    ended, paid = [], []
     for r in rows:
         if r.get("miner") != miner:
             continue
-        if r.get("status") != "open":
-            ended.append((r.get("updatedAt") or 0, r.get("status") == "settled"))
-        elif now - (r.get("openedAt") or now) > 5400_000:  # long overdue and nobody asked for the refund yet
-            ended.append((r["openedAt"] + 5400_000, False))
+        opened, ok = r.get("openedAt") or now, r.get("status") == "settled"
+        if ok:
+            paid.append(r.get("updatedAt") or 0)
+        # Order by opening time: a late refund would make an old failure look new. Skip the last 30 min,
+        # where only the quick successes have finished. Open after 90 min = failed, not yet refunded.
+        if now - opened > 1800_000 and (r.get("status") != "open" or now - opened > 5400_000):
+            ended.append((opened, ok))
     ended.sort(reverse=True)
-    last = [ok for _, ok in ended[:50]]
-    return {"finished": len(last), "rate": sum(last) / len(last) if last else 0.0, "failed_last_10": last[:10].count(False),
-            "paid_min_ago": min(((now - ts) / 60_000 for ts, ok in ended if ok), default=None)}
+    last = [ok for _, ok in ended[:20]]
+    return {"finished": len(last), "rate": sum(last) / len(last) if last else 0.0,
+            "paid_min_ago": (now - max(paid)) / 60_000 if paid else None}
 
 
 def good_record(rec: dict, min_rate: float) -> bool:
-    """Proven right now: settles for nearly everyone, no recent failure, and paid within the hour."""
-    return rec["finished"] >= 10 and rec["rate"] >= min_rate and rec["failed_last_10"] == 0 \
+    """Settles for most customers lately, and paid within the hour. A failure costs fees; the escrow comes back."""
+    return rec["finished"] >= 10 and rec["rate"] >= min_rate \
         and rec["paid_min_ago"] is not None and rec["paid_min_ago"] <= 60
 
 
@@ -670,7 +721,6 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
     """Choose a live miner from the Flop Chat relay by how its latest sessions ended.
 
     Returns None when there is nothing to use, or {"full": True} when every good miner is full.
-    "proven" is False when FLOPScan was down and only the lifetime record could be checked.
 
     The relay only lists miners it can forward a wallet session to; we never pick a miner we control.
     """
@@ -707,7 +757,7 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
                 min_escrow = min(int(x["offer"]["minEscrow"]) for x in rows) / 1e18
             else:
                 continue  # --via offer needs a signed offer
-        if min_escrow is not None and min_escrow > float(cfg["spend_amount_flop"]):
+        if min_escrow is not None and min_escrow > float(cfg["spend_unlock_flop"]):
             continue
         settled, timeouts = rel.get("settledCount", 0), rel.get("timeoutCount", 0)
         if timeouts > settled:
@@ -717,12 +767,11 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
             if r["miner"] not in records:
                 records[r["miner"]] = recent_record(r["miner"])
             rec = records[r["miner"]]
-            if rec and not good_record(rec, min_rate):
-                continue
-            rate = rec["rate"] if rec else rate
+            if not rec or not good_record(rec, min_rate):
+                continue  # an unread record is no proof: lifetime totals picked a dead miner on 2026-12-17
+            rate = rec["rate"]
+        r = dict(r, min_escrow=min_escrow or 0)
         scored.append((r, rate))
-    if any(records.get(r["miner"]) for r, _ in scored):  # prefer miners whose recent record we could read
-        scored = [s for s in scored if records.get(s[0]["miner"])]
     if not scored:
         if not store.get("spend:no_good_logged"):
             store.put("spend:no_good_logged", True)
@@ -741,16 +790,17 @@ def pick_relay_route(cfg: dict, network: str) -> dict | None:
         return {"full": True}
     store.put("spend:full_logged", False)
     scored = free
-    r = random.choices([s[0] for s in scored], weights=[s[1] ** 2 for s in scored])[0]
+    # The voucher follows compute, not FLOP, so a miner with a low minimum is the better buy.
+    usual = float(cfg["spend_unlock_flop" if unlock_due() else "spend_session_flop"])
+    r = random.choices([s[0] for s in scored],
+                       weights=[s[1] ** 2 * usual / max(usual, s[0]["min_escrow"]) for s in scored])[0]
     return {"miner": r["miner"], "model": r["model"], "endpoint": f"{relay}/api/miner-session/{r['miner']}",
-            "indexer": indexer or "", "proven": bool(records.get(r["miner"]))}
+            "indexer": indexer or "", "min_escrow": r["min_escrow"]}
 
 
-def large_amount(cfg: dict, bal: float, margin: float) -> float:
-    """FLOP for a large session, or 0 if the balance can't cover one and still leave keep_free_flop."""
-    low, top = float(cfg.get("spend_large_min_flop") or 0), float(cfg.get("spend_large_max_flop") or 0)
-    room = bal - margin - max(float(cfg.get("keep_free_flop") or 0), float(cfg["keep_reserve_flop"]))
-    return int(min(top, room) * 100) / 100 if top and room >= low and top >= low else 0.0
+def unlock_due() -> bool:
+    """True when the next session should be big enough to unlock the faucet's next refill."""
+    return bool(store.get("claim:needs_spend")) or time.time() - (store.get("spend:unlock_paid") or 0) > 20 * 3600
 
 
 # Rough FLOP of chain fees one session pays (open + close/timeout) per 1x of fee multiplier,
@@ -896,13 +946,14 @@ def spend(cfg: dict, network: str) -> None:
         defer("spend", 1800)
         return
     bal = store.get(f"net:{network}", {}).get("balance") or 0
-    amount = str(cfg["spend_amount_flop"])
+    # A cooperative close pays the miner the whole escrow, however little compute was used, and vouchers
+    # count compute. So pay little, except once per refill cycle, when the faucet wants a bigger spend.
+    unlock = unlock_due()
+    amount = float(cfg["spend_unlock_flop" if unlock else "spend_session_flop"])
     margin = max(0.1, est_fee)  # chain fees come out of the balance too
-    if bal - float(amount) - margin < cfg["keep_reserve_flop"] and bal >= STARTER_SPEND + 0.1 + margin:
-        # Starter rule: a new wallet only gets 1 FLOP, and the 10 FLOP refill needs >= 0.5 FLOP of
-        # settled spend first. A 0.5 session (plus ~0.1 fees) is the smallest step that unlocks it.
-        amount = f"{STARTER_SPEND}"
-    elif bal - float(amount) - margin < cfg["keep_reserve_flop"]:
+    # The unlocking session may dip into the reserve: a new wallet only has 1 FLOP and needs it for the refill.
+    reserve = 0.1 if unlock else float(cfg["keep_reserve_flop"])
+    if bal - amount - margin < reserve:
         if not store.get(f"spend:low_logged:{day}"):
             store.put(f"spend:low_logged:{day}", True)
             store.log(SRC, "spend", f"Skipped: balance {bal:.4f} would drop under reserve. Waiting for the refill.",
@@ -923,16 +974,17 @@ def spend(cfg: dict, network: str) -> None:
     else:
         route = {"miner": cfg["spend_miner"], "endpoint": cfg["spend_endpoint"], "model": cfg["spend_model"],
                  "indexer": cfg.get(f"indexer_{network}") or config.NETWORKS[network].get("indexer") or ""}
-    # Small test session first; large ones once it settled, and only on a miner proven right now.
-    tested = bool(store.get("spend:tested"))
-    big = large_amount(cfg, bal, margin) if tested and route.get("proven") else 0
-    if big > float(amount):
-        amount = f"{big:g}"
-    prompt = random.choice(PROMPTS)
+    amount = max(amount, route.get("min_escrow") or 0)
+    if bal - amount - margin < reserve:
+        defer("spend", 1800)
+        return
+    amount = f"{math.ceil(round(amount * 1e6, 3)) / 1e6:.6f}".rstrip("0").rstrip(".")  # never under the minimum
+    target_gn = session_gn(cfg, route["miner"])
+    prompt = make_prompt(target_gn, route["model"])
     fill = {"flop": str(config.FLOP_BIN), "network": network, "keystore": str(config.KEYSTORE),
             "miner": route["miner"], "endpoint": route["endpoint"], "model": route["model"],
             "indexer": route["indexer"], "amount": amount, "prompt": prompt,
-            "max_tokens": "512" if tested else "128"}
+            "max_tokens": str(ANSWER_TOKENS)}
     argv = [a.format(**fill) for a in cfg["spend_command"]]
     env = dict(os.environ, FLOP_KEY_PASSWORD=config.KEYSTORE_PASS.read_text().strip())
     rpc_url = config.NETWORKS[network]["rpc"]
@@ -947,19 +999,20 @@ def spend(cfg: dict, network: str) -> None:
     try:
         proc = subprocess.run(argv, cwd=config.ROOT, env=env, capture_output=True, text=True,
                               timeout=int(cfg["spend_timeout_seconds"]))
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         # The open may already be on chain; never retry blindly. Escrow returns or settles when the
-        # channel's 1200 s lifetime ends. Skip this miner for a few hours.
+        # channel's 1200 blocks (~45 min) end. Skip this miner for a few hours.
         bad = store.get("spend:bad_miners", {})
         bad[route["miner"]] = time.time() + 6 * 3600
         store.put("spend:bad_miners", bad)
         store.put("activity", None)
-        store.put("spend:tested", False)
+        note_gn(route["miner"], 0.5)
         defer("reclaim", 600)
         store.put(f"fees_paid:{network}:{day}", round(fees_today + session_fee(None, mult), 4))
         store.log(SRC, "spend", f"Session on {route['miner'][:8]} timed out after {cfg['spend_timeout_seconds']}s. "
                   "The channel may still settle; check FLOPScan before assuming a loss.", ok=False, network=network,
-                  detail={"route": route})
+                  detail={"route": route, "amount": float(amount), "target_gn": round(target_gn),
+                          "stderr": (e.stderr or b"").decode("utf-8", "replace")[-2000:]})
         defer("spend", 3600)
         return
     result = parse_cli_json(proc.stdout)
@@ -968,13 +1021,14 @@ def spend(cfg: dict, network: str) -> None:
     store.put(f"spent:{network}:{day}", done + (1 if ok else 0))
     msg = (result.get("message") if isinstance(result, dict) else None) or err.get("message") or ""
     reason = None if ok else failure_reason(str(msg) or proc.stderr[-400:])
-    full = not ok and "MinerCapacityFullyReserved" in (str(msg) + proc.stderr)
+    # Nothing was opened or paid: the miner is full, or its offer went stale. Just try another one soon.
+    full = not ok and any(x in str(msg) + proc.stderr for x in ("MinerCapacityFullyReserved", "No channel was submitted"))
     if not ok:  # a full miner is fine again once its sessions end (20 min); others get a longer break
         bad = store.get("spend:bad_miners", {})
         bad[route["miner"]] = time.time() + (1200 if full else 3 * 3600)
         store.put("spend:bad_miners", bad)
         if not full:
-            store.put("spend:tested", False)
+            note_gn(route["miner"], 0.5)
             defer("reclaim", 1800)  # if the escrow is stuck, ask for it back once the session expired
     # What the session really cost: balance before minus after (escrow paid + chain fees, or just fees
     # when the escrow was refunded). Measured, so fee spikes show up.
@@ -993,7 +1047,8 @@ def spend(cfg: dict, network: str) -> None:
                + (f", cost {cost:.3f} FLOP" if cost is not None else "")
                + ("" if ok else f": {reason}"))
     store.log(SRC, "spend", summary, ok=ok, network=network,
-              detail={"result": result, "error": err or None, "stderr": proc.stderr[-2000:], "prompt": prompt,
+              detail={"result": result, "error": err or None, "stderr": proc.stderr[-2000:],
+                      "prompt": prompt[:300], "prompt_chars": len(prompt), "target_gn": round(target_gn),
                       "route": route, "reason": reason, "cost": cost, "fees": fees, "amount": float(amount),
                       "fee_multiplier": (store.get(f"fees:{network}") or {}).get("multiplier")})
     if ok:
@@ -1015,12 +1070,9 @@ def spend(cfg: dict, network: str) -> None:
         return
     store.put("spend:quick_retries", 0)
     if ok:
-        store.put("spend:tested", True)
-        left = bal - float(amount) - margin
-        if route.get("proven") and large_amount(cfg, left, margin):
-            # Enough for another large session: fees can jump within the hour, so don't wait.
-            defer("spend", random.uniform(300, 600))
-            return
+        note_gn(route["miner"], 1.5)
+        if float(amount) >= float(cfg["spend_unlock_flop"]):
+            store.put("spend:unlock_paid", time.time())
     defer("spend", session_gap(cfg["spend_sessions_per_day"], done + 1) if ok else 1800)
 
 

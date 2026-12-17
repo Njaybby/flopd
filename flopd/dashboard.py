@@ -178,7 +178,7 @@ def state() -> dict:
                    "spend_command_set": bool(cfg["spend_miner"] and cfg["spend_endpoint"]
                                              and config.KEYSTORE.exists() and config.KEYSTORE_PASS.exists()),
                    "keystore": config.KEYSTORE.exists(),
-                   "spend_amount_flop": cfg["spend_amount_flop"],
+                   "spend_session_flop": cfg["spend_session_flop"],
                    "spend_sessions_per_day": cfg["spend_sessions_per_day"]},
         "events": store.recent(250),
         "sessions": sessions(),
@@ -248,6 +248,7 @@ ACTIONS = {
     "probe-now": lambda: (store.put("next:probe", 0), store.put("next:market", 0)),
     "pause-spend": lambda: store.put("paused_spend", True),
     "resume-spend": lambda: store.put("paused_spend", False),
+    "update-now": lambda: store.put("next:update", 0),
     "ack-alerts": lambda: store.put("alerts_seen_ts", time.time()),
 }
 

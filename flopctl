@@ -50,7 +50,7 @@ if addr:
     else:
         print(f"Vouchers   {D}(FLOPScan didn't answer: HTTP {code}; try again later){X}")
 spend = cfg.get("spend_enabled") and not store.get("paused_spend")
-print(f"Spending   {'on' if spend else Y + 'off' + X} · up to {cfg['spend_sessions_per_day']} × {cfg['spend_amount_flop']} FLOP a day")
+print(f"Spending   {'on' if spend else Y + 'off' + X} · up to {cfg['spend_sessions_per_day']} × {cfg['spend_session_flop']} FLOP a day")
 up = store.get("update:status") or {}
 if up:
     print(f"Version    {up.get('head')} on {up.get('branch')} {D}(update check {int((time.time() - up.get('checked', 0)) / 60)} min ago){X}")

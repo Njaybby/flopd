@@ -97,8 +97,8 @@ ok "Wallet: $ADDR"
 # ------------------------------------------------------------------ 5. spending
 step "Spending"
 cat <<EOF
-   flopd earns by paying miners for small AI answers (about 0.9 testnet FLOP each, up to
-   9 a day). Testnet FLOP is free from the faucet and has no market value; it keeps 0.5 FLOP
+   flopd earns by paying miners for small AI answers (about 0.1 testnet FLOP each, up to
+   24 a day). Testnet FLOP is free from the faucet and has no market value; it keeps 0.5 FLOP
    back and never spends more than the wallet holds. Without spending, nothing is earned.
 EOF
 spend=false; yes "Turn automatic spending on?" && spend=true

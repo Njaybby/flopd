@@ -317,7 +317,7 @@ function derive(d) {
   const hb = Object.fromEntries((d.heartbeats || []).map(b => [b.component, b]));
   const workerOk = !!(hb.worker && hb.worker.ok && now() - hb.worker.ts < 900);
   const tn = d.networks?.testnet || {}, cfg = d.config || {};
-  const amt = parseFloat(cfg.spend_amount_flop) || 0.9;
+  const amt = parseFloat(cfg.spend_session_flop) || 0.1;
   const runway = tn.balance != null ? Math.max(0, Math.floor((tn.balance - RESERVE) / (amt + FEE))) : null;
   const settled = (d.sessions || []).filter(s => s.ok);
   const spendOn = cfg.spend_enabled && !d.spend_paused;
@@ -346,7 +346,7 @@ function render(d) {
   }
   else if (s.feeHigh) { v = "Waiting for <span>network fees</span> to drop."; sub = `Chain fees are ${fmt(s.fee.multiplier, 0)}× normal, so one session would cost about ${fmt(s.fee.est_session_fees, 1)} FLOP in fees on top of the ${s.amt} paid to the miner. Spending resumes by itself below ${s.fee.limit}×.`; }
   else if (s.runway === 0) { v = "Earning, but <span>out of runway.</span>"; sub = "The balance is at the reserve. Sessions resume as soon as a faucet refill lands."; }
-  else if (s.settled.length) { v = `Earning on testnet. <span>${fmt(vTotal ?? 0, 1)} vouchers</span> so far.`; sub = `Each settled session pays a miner and mints one Agent voucher unit per FLOP. Next session ${until(d.next_spend)}.`; }
+  else if (s.settled.length) { v = `Earning on testnet. <span>${fmt(vTotal ?? 0, 4)} vouchers</span> so far.`; sub = `Each settled session pays a miner and mints Agent vouchers for the compute it used. Next session ${until(d.next_spend)}.`; }
   else { v = "Ready to <span>spend.</span>"; sub = "Scoring is live. The first settled session will mint vouchers."; }
   const act = d.activity;
   if (act && act.kind === "session" && s.workerOk) {
@@ -364,16 +364,16 @@ function render(d) {
     (s.fee.multiplier != null ? chip(s.feeHigh ? "bad" : s.fee.multiplier > 1.5 ? "warn" : "ok", s.feeHigh ? `Fees ${fmt(s.fee.multiplier, 0)}× normal` : `Fees ${fmt(s.fee.multiplier, 1)}× ${s.fee.multiplier > 1.5 ? "normal" : "(normal)"}`) : "");
 
   // vouchers
-  $("#vTotal").innerHTML = vTotal != null ? `${fmt(vTotal, 1)}<small>units</small>` : "—";
+  $("#vTotal").innerHTML = vTotal != null ? `${fmt(vTotal, 4)}<small>units</small>` : "—";
   $("#vCap").textContent = s.v ? `${s.v.mints} mints · 1 unit per FLOP paid in a settled session · finalized block ${s.v.finalized?.toLocaleString() ?? "—"}` : "Waiting for FLOPScan…";
   if (s.v?.recent?.length) {
     const rec = [...s.v.recent].sort((a, b) => a.ts - b.ts);
     let acc = s.v.total - rec.reduce((a, r) => a + r.units, 0);
     const pts = [[rec[0].ts - 3600, acc]];
-    const marks = rec.map(r => { acc += r.units; return [r.ts, +acc.toFixed(4), r]; });
+    const marks = rec.map(r => { acc += r.units; return [r.ts, +acc.toFixed(6), r]; });
     pts.push(...marks, [Math.max(now(), marks[marks.length - 1][0] + 60), acc]);
     lineChart($("#vChart"), pts, {step: true, yMin0: true, label: "Cumulative Agent vouchers", markers: marks,
-      tip: p => `${fmt(p[1], 1)} units<br><span>${day(p[0])}${p[2] ? ` · +${p[2].units} at block ${p[2].block.toLocaleString()}` : ""}</span>`});
+      tip: p => `${fmt(p[1], 4)} units<br><span>${day(p[0])}${p[2] ? ` · +${p[2].units} at block ${p[2].block.toLocaleString()}` : ""}</span>`});
   } else $("#vChart").innerHTML = `<div class="empty">No mints yet.</div>`;
 
   // strip
@@ -459,7 +459,7 @@ function render(d) {
   renderFeed();
   document.querySelectorAll("#mode button").forEach(b => b.classList.toggle("on", b.dataset.a === "mode-" + s.cfg.mode));
   document.querySelectorAll("#spendSeg button").forEach(b => b.classList.toggle("on", (b.dataset.a === "pause-spend") === !!d.spend_paused));
-  $("#cfgline").textContent = `up to ${perDay} × ${s.cfg.spend_amount_flop} FLOP a day`;
+  $("#cfgline").textContent = `up to ${perDay} × ${s.cfg.spend_session_flop} FLOP a day`;
 }
 
 function renderFeed() {

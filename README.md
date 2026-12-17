@@ -3,8 +3,8 @@
 flopd runs quietly in the background on your computer and does the FLOP testnet routine for you:
 
 1. **Claims free testnet FLOP** from the official faucet: 1 FLOP the first time, then a 10 FLOP refill every 24 hours.
-2. **Spends it on small AI answers** from independent FLOP miners (about 0.9 FLOP each, up to 9 a day), through the official Flop Chat relay.
-3. **Earns Agent vouchers.** Every paid answer that settles on-chain mints 1 voucher unit per FLOP paid, to your wallet.
+2. **Spends it on small AI answers** from independent FLOP miners (about 0.1 FLOP each, up to 24 a day), through the official Flop Chat relay.
+3. **Earns Agent vouchers.** Every paid answer that settles on-chain mints vouchers to your wallet for the compute it used.
 4. **Shows it all on a dashboard** at http://127.0.0.1:8787, and **updates itself** from this GitHub page when fixes come out.
 
 You don't need any AI tools, coding knowledge or crypto exchange account. Setup is one script that asks you a few plain questions. It takes about 15 minutes.
@@ -137,7 +137,7 @@ What to expect:
 |---|---|
 | First few minutes | *Worker running*. It claims **1 FLOP** from the faucet. |
 | Within ~30 min | First **inference session settled**; **vouchers** appear (FLOPScan can take a few minutes). |
-| After that | About 9 sessions a day, spread out. A **10 FLOP refill** every 24 h keeps it going. |
+| After that | Up to 24 sessions a day, spread out. A **10 FLOP refill** every 24 h keeps it going. |
 
 Or check from the terminal:
 ```bash
@@ -203,8 +203,8 @@ Settings live in `flopd/var/config.json` (create it if it's missing). Only add w
 
 ```json
 {
-  "spend_amount_flop": "0.9",
-  "spend_sessions_per_day": 9,
+  "spend_session_flop": 0.1,
+  "spend_sessions_per_day": 24,
   "auto_update": true
 }
 ```
@@ -212,12 +212,12 @@ Settings live in `flopd/var/config.json` (create it if it's missing). Only add w
 | Setting | Default | Meaning |
 |---|---|---|
 | `spend_enabled` | set by setup | Spend at all (same as `./flopctl spend on/off`) |
-| `spend_amount_flop` | `"0.9"` | FLOP paid per session (vouchers follow what's paid) |
-| `spend_sessions_per_day` | `9` | Sessions per UTC day. 9 × 0.9 plus fees fits the daily 10 FLOP refill |
+| `spend_session_flop` | `0.1` | FLOP paid per session, or the miner's minimum if higher. Vouchers follow the compute used, not the FLOP paid |
+| `spend_unlock_flop` | `0.5` | Paid for one session per refill cycle, because the faucet wants a bigger spend before the next refill |
+| `spend_max_gn` | `600000` | Most compute to ask for in one session (vouchers = this × 0.00000002) |
+| `spend_sessions_per_day` | `24` | Most sessions per UTC day. 24 × 0.1 plus fees fits the daily 10 FLOP refill |
 | `keep_reserve_flop` | `0.5` | Never spend below this |
-| `spend_large_min_flop` / `spend_large_max_flop` | `3` / `4.75` | Session size once a small one has settled and the balance allows it. Set the max to `0` to always use `spend_amount_flop` |
-| `keep_free_flop` | `2.5` | Large sessions always leave at least this much |
-| `miner_min_settle_rate` | `0.9` | Only use miners that settled this share of their last 50 sessions (and none failed in the last 10). `0` turns the check off |
+| `miner_min_settle_rate` | `0.6` | Only use miners that settled this share of their last 20 sessions. `0` turns the check off |
 | `max_fee_multiplier` | `15` | Wait while network fees are above this many times normal (a settled session costs about 0.012 FLOP per 1×) |
 | `max_fee_multiplier_refill` | `40` | The limit used instead while the faucet wants one more settled session before it pays the next refill |
 | `max_daily_fees_flop` | `3` | Most FLOP to lose to session fees per UTC day, failed sessions included (estimated) |
